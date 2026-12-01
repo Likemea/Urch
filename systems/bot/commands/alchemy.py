@@ -4,12 +4,12 @@ from discord import app_commands
 from discord.ext import commands
 from typing import List
 
+from systems.game.refineryrecipes import get_item_display_name
 from systems.game.utils import (
     ensure_user,
     has_requirements,
     consume_requirements,
     currency_count,
-    RARITY_ID_TO_NAME,
 )
 from systems.game.recipes import POTION_RECIPES
 from systems.game.buffs import apply_potion_craft
@@ -48,7 +48,7 @@ class RecipesCommand(
             req_lines = []
             for item_key, amount in recipe.get("reqs", {}).items():
                 user_has = await currency_count(user_id, item_key, user_obj=user)
-                display_name = RARITY_ID_TO_NAME.get(item_key, item_key.capitalize())
+                display_name = get_item_display_name(item_key)
                 status = "✅" if user_has >= amount else "❌"
                 req_lines.append(f"• {status} **{display_name}**: {user_has:,}/{amount:,}")
 
@@ -135,7 +135,7 @@ class RecipesCommand(
             if not ok:
                 missing_items = []
                 for k, amt in missing.items():
-                    name = RARITY_ID_TO_NAME.get(k, k.capitalize())
+                    name = get_item_display_name(k)
                     missing_items.append(f"{amt:,}x {name}")
                 await _send_response(
                     interaction,

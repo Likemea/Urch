@@ -33,9 +33,9 @@ def test_additive_luck_2_deepened():
 
 def test_exp_luck_deepened():
     upg = LUCK_UPGRADES["exp_luck"]
-    assert upg["max_tier"] == 18
-    assert len(upg["requirements"]) == 18
-    for tier in range(1, 19):
+    assert upg["max_tier"] == 22
+    assert len(upg["requirements"]) == 22
+    for tier in range(1, 23):
         assert tier in upg["requirements"]
         for item, count in upg["requirements"][tier].items():
             assert count > 0
@@ -47,9 +47,9 @@ def test_exp_luck_deepened():
 
 def test_clover_luck_deepened():
     upg = CLOVER_UPGRADES["clover_luck"]
-    assert upg["max_tier"] == 20
-    assert len(upg["requirements"]) == 20
-    for tier in range(1, 21):
+    assert upg["max_tier"] == 25
+    assert len(upg["requirements"]) == 25
+    for tier in range(1, 26):
         assert tier in upg["requirements"]
         for item, count in upg["requirements"][tier].items():
             assert count > 0

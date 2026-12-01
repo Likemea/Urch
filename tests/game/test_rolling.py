@@ -110,13 +110,14 @@ async def test_roll_rarities_weights_decay_and_common_floor(fresh_db):
 @pytest.mark.asyncio
 async def test_process_autorolls_does_not_crash(fresh_db):
     await fresh_db.ensure_user("u12")
-    await fresh_db.set_autoroll_status("u12", True)
+    await fresh_db.update_autoroll_fuel("u12", "cfuel_mk1", 600.0, 0.0, autoroll_active=True)
 
     rare_hits = await process_autorolls(["u12"])
     assert isinstance(rare_hits, list)
 
     data = await fresh_db.get_user_data("u12")
     assert data["roll_count"] >= 1, "Autoroll did not increment roll_count"
+    assert data["autoroll_fuel_seconds"] == pytest.approx(590.0)
 
 
 @pytest.mark.asyncio
@@ -220,6 +221,10 @@ async def test_process_autorolls_single_db_load_per_user(fresh_db):
         "clover": {},
     }
     user["currencies"] = {"potion_exp_overclock_potion": int(time.time()) + 300}
+    user["autoroll_active"] = 1
+    user["autoroll_fuel_type"] = "cfuel_mk2"
+    user["autoroll_fuel_seconds"] = 1800.0
+    user["autoroll_fuel_burned"] = 0.0
     await fresh_db.save_user_data(user_id, user)
 
     with (

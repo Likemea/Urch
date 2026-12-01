@@ -89,6 +89,7 @@ async def update_user_data(
     new_rarity: Union[str, List[str]],
     action: str = "none",
     clover_mult: Optional[float] = None,
+    fuel_mult: Optional[float] = None,
     user_obj: Optional[Dict[str, any]] = None,
 ) -> Optional[Dict[str, any]]:
     async with db.lock_user(user_id):
@@ -146,7 +147,9 @@ async def update_user_data(
             effective_luck = (new_luck + bonuses["luck_bonus"]) * bonuses["exp_bonus"]
 
             earned_clovers = 0
+            earned_fuel = 0
             currency_diff = {}
+            buff_data_cache = None
             if effective_luck >= 10000:
                 clover_chance = float(bonuses.get("clover_chance", 0.10))
                 triggers = sum(1 for _ in range(roll_count_inc) if random.random() < clover_chance)
@@ -156,10 +159,10 @@ async def update_user_data(
                         try:
                             from systems.game.buffs import evaluate_active_buffs
 
-                            buff_data = await evaluate_active_buffs(
+                            buff_data_cache = await evaluate_active_buffs(
                                 user_id, context="manual", user_obj=user
                             )
-                            clover_mult = float(buff_data.get("clover_mult", 1.0))
+                            clover_mult = float(buff_data_cache.get("clover_mult", 1.0))
                         except Exception:
                             clover_mult = 1.0
 
@@ -168,15 +171,35 @@ async def update_user_data(
                         float(bonuses.get("clover_bonus", 0.0))
                         - (1.0 if float(bonuses.get("clover_bonus", 0.0)) >= 1.0 else 0.0),
                     )
+                    manual_clover_mult = float(bonuses.get("manual_clover_mult", 1.0))
                     base_multi = float(user.get("clover_multi", 1.0)) + extra_bonus
-                    earned_clovers = int(triggers * base_multi * clover_mult)
+                    earned_clovers = int(triggers * base_multi * clover_mult * manual_clover_mult)
                     if earned_clovers > 0:
                         currencies = user.setdefault("currencies", {})
                         currencies["clovers"] = currencies.get("clovers", 0) + earned_clovers
                         user["clovers_earned"] = user.get("clovers_earned", 0) + earned_clovers
                         currency_diff["clovers"] = earned_clovers
 
+            if int(bonuses.get("refinery_tier", 0)) >= 1:
+                fuel_chance = float(bonuses.get("fuel_drop_chance", 0.15))
+                fuel_triggers = sum(
+                    1 for _ in range(roll_count_inc) if random.random() < fuel_chance
+                )
+                if fuel_triggers > 0:
+                    if fuel_mult is None:
+                        if buff_data_cache is not None:
+                            fuel_mult = float(buff_data_cache.get("fuel_mult", 1.0))
+                        else:
+                            fuel_mult = 1.0
+                    fuel_yield = int(bonuses.get("fuel_drop_yield", 1))
+                    earned_fuel = int(fuel_triggers * fuel_yield * float(fuel_mult))
+                    if earned_fuel > 0:
+                        currencies = user.setdefault("currencies", {})
+                        currencies["ref_fuel_t1"] = currencies.get("ref_fuel_t1", 0) + earned_fuel
+                        currency_diff["ref_fuel_t1"] = earned_fuel
+
             user["last_earned_clovers"] = earned_clovers
+            user["last_earned_fuel"] = earned_fuel
 
             await db.bulk_update_autoroll(
                 [
@@ -405,6 +428,7 @@ async def process_autorolls(user_ids: List[str]):
         return []
 
     from systems.game.buffs import evaluate_active_buffs, apply_dupe_buff
+    from systems.game.industry import consume_autoroll_tick_fuel
 
     rare_hits = []  # List of (user_id, rarity_name, one_in, total_luck)
 
@@ -412,6 +436,12 @@ async def process_autorolls(user_ids: List[str]):
         async with db.lock_user(user_id):
             user = await db.get_user_data(user_id)
             if not user:
+                continue
+
+            fuel_tick = consume_autoroll_tick_fuel(user)
+            if not fuel_tick["has_fuel"]:
+                await db.update_autoroll_fuel(user_id, None, 0.0, 0.0, autoroll_active=False)
+                await asyncio.sleep(0)
                 continue
 
             # Luck and bonuses
@@ -424,12 +454,12 @@ async def process_autorolls(user_ids: List[str]):
                 total_luck = (base_luck + bonuses["luck_bonus"]) * bonuses["exp_bonus"]
 
             buff_data = await evaluate_active_buffs(user_id, context="autoroll", user_obj=user)
-            total_luck *= buff_data["luck_mult"]
+            total_luck *= buff_data["luck_mult"] * fuel_tick["luck_mult"]
 
             total_luck = max(1.0, total_luck)
 
             extra_rolls = bonuses.get("multi_roll", 0)
-            num_rolls = max(1, 1 + int(extra_rolls / 2))
+            num_rolls = max(1, 1 + int(extra_rolls / 2) + fuel_tick["extra_rolls"])
 
             results = await roll_rarities(user_id, count=num_rolls, provided_luck=total_luck)
             results, _ = apply_dupe_buff(results, buff_data)
@@ -457,23 +487,8 @@ async def process_autorolls(user_ids: List[str]):
             new_luck = round(current_luck + (LUCK_GROWTH_PER_ROLL * roll_count_inc), 3)
             max_luck = max(user.get("max_luck", 1.0), new_luck)
 
-            # Clovers
-            clovers_earned = user.get("clovers_earned", 0)
-            currency_diff = {}
-            if total_luck >= 10000:
-                clover_chance = float(bonuses.get("clover_chance", 0.10))
-                triggers = sum(1 for _ in range(roll_count_inc) if random.random() < clover_chance)
-                if triggers > 0:
-                    extra_bonus = max(
-                        0.0,
-                        float(bonuses.get("clover_bonus", 0.0))
-                        - (1.0 if float(bonuses.get("clover_bonus", 0.0)) >= 1.0 else 0.0),
-                    )
-                    base_multi = float(user.get("clover_multi", 1.0)) + extra_bonus
-                    earned_clovers = int(triggers * base_multi * buff_data.get("clover_mult", 1.0))
-                    if earned_clovers > 0:
-                        currency_diff["clovers"] = earned_clovers
-                        clovers_earned += earned_clovers
+            # Autoroll intentionally grants no Clovers or T1 Fuel; only depleted fuel is emitted.
+            currency_diff = dict(fuel_tick["depleted_diff"])
 
             update = {
                 "user_id": user_id,
@@ -481,7 +496,11 @@ async def process_autorolls(user_ids: List[str]):
                 "highscore": new_highscore,
                 "luck_multi": new_luck,
                 "max_luck": max_luck,
-                "clovers_earned": clovers_earned,
+                "clovers_earned": user.get("clovers_earned", 0),
+                "autoroll_active": fuel_tick["still_active"],
+                "autoroll_fuel_type": fuel_tick["new_fuel_type"],
+                "autoroll_fuel_seconds": fuel_tick["new_fuel_seconds"],
+                "autoroll_fuel_burned": fuel_tick["new_fuel_burned"],
                 "inventory_diff": inventory_diff,
                 "currency_diff": currency_diff,
             }

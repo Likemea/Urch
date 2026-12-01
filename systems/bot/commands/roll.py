@@ -80,6 +80,7 @@ class ButtonView(discord.ui.View):
                 all_rolls,
                 action="keep",
                 clover_mult=buff_data.get("clover_mult", 1.0),
+                fuel_mult=buff_data.get("fuel_mult", 1.0),
                 user_obj=user,
             )
             if not updated_user:
@@ -100,9 +101,15 @@ class ButtonView(discord.ui.View):
             dupe_str = ", ".join(f"x{c} {r}" if c > 1 else r for r, c in dupe_counts.items())
             summary += f"\n\n🧬 **Duped!** (+{dupe_str})"
 
+        drops = []
         earned_clovers = updated_user.get("last_earned_clovers", 0)
         if earned_clovers > 0:
-            summary += f"\n\n☘ +{earned_clovers} Clover{'s' if earned_clovers > 1 else ''}!"
+            drops.append(f"☘ +{earned_clovers} Clover{'s' if earned_clovers > 1 else ''}")
+        earned_fuel = updated_user.get("last_earned_fuel", 0)
+        if earned_fuel > 0:
+            drops.append(f"🛢️ +{earned_fuel} Crude Oil")
+        if drops:
+            summary += "\n\n" + " • ".join(drops) + "!"
 
         new_roll_count = updated_user.get("roll_count", user.get("roll_count", 0))
         new_highscore = updated_user.get(
@@ -186,6 +193,7 @@ class RollCommand(commands.Cog):
                 all_rolls,
                 action="keep",
                 clover_mult=buff_data.get("clover_mult", 1.0),
+                fuel_mult=buff_data.get("fuel_mult", 1.0),
                 user_obj=user,
             )
             if not updated_user:
@@ -206,9 +214,15 @@ class RollCommand(commands.Cog):
             dupe_str = ", ".join(f"x{c} {r}" if c > 1 else r for r, c in dupe_counts.items())
             summary += f"\n\n🧬 **Duped!** (+{dupe_str})"
 
+        drops = []
         earned_clovers = updated_user.get("last_earned_clovers", 0)
         if earned_clovers > 0:
-            summary += f"\n\n☘ +{earned_clovers} Clover{'s' if earned_clovers > 1 else ''}!"
+            drops.append(f"☘ +{earned_clovers} Clover{'s' if earned_clovers > 1 else ''}")
+        earned_fuel = updated_user.get("last_earned_fuel", 0)
+        if earned_fuel > 0:
+            drops.append(f"🛢️ +{earned_fuel} Crude Oil")
+        if drops:
+            summary += "\n\n" + " • ".join(drops) + "!"
 
         roll_count = updated_user.get("roll_count", user.get("roll_count", 0))
         highscore = updated_user.get("highscore", all_rolls[0] if all_rolls else "")

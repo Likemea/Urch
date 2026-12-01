@@ -98,6 +98,7 @@ async def test_dupe_potion_craft_and_autoroll_integration(tmp_path):
     try:
         uid = "dupe_tester_1"
         await ensure_user(uid)
+        await db.update_autoroll_fuel(uid, "cfuel_mk1", 600.0, 0.0, autoroll_active=True)
         ok = await apply_potion_craft(uid, "dupe_potion", amount=1)
         assert ok is True
 

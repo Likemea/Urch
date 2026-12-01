@@ -60,6 +60,7 @@ async def evaluate_active_buffs(
     results = {
         "luck_mult": 1.0,
         "clover_mult": 1.0,
+        "fuel_mult": 1.0,
         "extra_rolls": 0,
         "dupe_chance": 0.0,
         "dupe_min_one_in": 1_000_000,
@@ -116,6 +117,7 @@ async def evaluate_active_buffs(
         if is_active:
             results["luck_mult"] *= buff.get("luck_mult", 1.0)
             results["clover_mult"] *= buff.get("clover_mult", 1.0)
+            results["fuel_mult"] *= buff.get("fuel_mult", 1.0)
             results["extra_rolls"] += buff.get("extra_rolls", 0)
             if "dupe_chance" in buff:
                 results["dupe_chance"] = max(

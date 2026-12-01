@@ -4,7 +4,7 @@ ROLL_UPGRADES = {
     "multi_roll": {
         "name": "🎰 Multi Roll",
         "description": "+1 extra 🎰roll per tier",
-        "max_tier": 6,
+        "max_tier": 10,
         "requirements": {
             1: {"hot": 8, "pi": 4},
             2: {"ruby": 5, "mythic": 4, "kromer": 2, "unique": 1},
@@ -42,6 +42,10 @@ ROLL_UPGRADES = {
                 "unstoppable": 21,
                 "atmospheric": 12,
             },
+            7: {"carbide": 8, "heavy_water": 8, "multiversal": 4, "matter": 4},
+            8: {"osmiridium": 10, "cryo_cell": 8, "supercluster": 4, "scalar": 2},
+            9: {"radium_cell": 12, "starium_plate": 10, "colossus": 3, "aquatic": 2},
+            10: {"comettium_rod": 12, "neutron_plate": 12, "super_comettium": 2, "rngesus": 1},
         },
         "effect": lambda tier, user: {"multi_roll": tier},
     },

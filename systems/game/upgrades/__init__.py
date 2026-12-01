@@ -2,6 +2,11 @@
 import math
 
 from .clover_upgrades import CLOVER_UPGRADES
+from .industry_upgrades import (
+    INDUSTRY_UPGRADES,
+    get_autoroll_tank_seconds,
+    get_refinery_slots,
+)
 from .luck_upgrades import (
     LUCK_UPGRADES,
     calculate_pit_luck_gain,
@@ -14,6 +19,7 @@ UPGRADE_CATEGORIES = {
     "luck": LUCK_UPGRADES,
     "roll": ROLL_UPGRADES,
     "clover": CLOVER_UPGRADES,
+    "industry": INDUSTRY_UPGRADES,
 }
 
 
@@ -36,6 +42,14 @@ def get_upgrade_effect(
         "clover_every": 10,
         "lucky_roll_active": False,
         "autoroll_unlocked": False,
+        "refinery_tier": 0,
+        "refinery_slots": 0,
+        "forge_tier": 0,
+        "fuel_drop_chance": 0.15,
+        "fuel_drop_yield": 1,
+        "manual_clover_mult": 1.0,
+        "autoroll_tank_seconds": get_autoroll_tank_seconds(0),
+        "pit_yield_mult": 1.0,
     }
 
     user = user_obj
@@ -128,6 +142,31 @@ def get_upgrade_effect(
                     if "clover_every" in res:
                         effects["clover_every"] = res["clover_every"]
 
+    industry_upgs = upgrades.get("industry", {})
+    for key, tier in industry_upgs.items():
+        if not tier:
+            continue
+        tier = int(tier)
+        if key in INDUSTRY_UPGRADES:
+            defn = INDUSTRY_UPGRADES[key]
+            if "effect" in defn and callable(defn["effect"]):
+                res = defn["effect"](tier, user)
+                if isinstance(res, dict):
+                    effects["luck_bonus"] += res.get("luck_bonus", 0.0)
+                    effects["exp_bonus"] *= res.get("exp_bonus", 1.0)
+                    for direct_key in (
+                        "refinery_tier",
+                        "refinery_slots",
+                        "forge_tier",
+                        "fuel_drop_chance",
+                        "fuel_drop_yield",
+                        "manual_clover_mult",
+                        "autoroll_tank_seconds",
+                        "pit_yield_mult",
+                    ):
+                        if direct_key in res:
+                            effects[direct_key] = res[direct_key]
+
     if effects["lucky_roll_active"]:
         base_luck = float(user.get("luck_multi", 1.0))
         current_luck = (base_luck + effects["luck_bonus"]) * effects["exp_bonus"]
@@ -146,7 +185,10 @@ __all__ = [
     "UPGRADE_CATEGORIES",
     "get_upgrade_effect",
     "LUCK_UPGRADES",
+    "INDUSTRY_UPGRADES",
     "get_pit_luck_divisor",
     "get_pit_luck_multiplier",
     "calculate_pit_luck_gain",
+    "get_refinery_slots",
+    "get_autoroll_tank_seconds",
 ]

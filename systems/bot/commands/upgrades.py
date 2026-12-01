@@ -2,9 +2,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from systems.game.refineryrecipes import get_item_display_name
 from systems.game.upgrades import UPGRADE_CATEGORIES
 from systems.game.utils import (
-    RARITY_ID_TO_NAME,
     consume_requirements,
     ensure_user,
     format_number,
@@ -59,6 +59,15 @@ class UpgradeView(discord.ui.View):
             )
 
         self.category = "clover"
+        self.page = 0
+        self.update_buttons()
+        await interaction.response.edit_message(embed=await self.format_page(), view=self)
+
+    @discord.ui.button(label="🏭", style=discord.ButtonStyle.primary, row=0)
+    async def show_industry(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if str(interaction.user.id) != self.user_id:
+            return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
+        self.category = "industry"
         self.page = 0
         self.update_buttons()
         await interaction.response.edit_message(embed=await self.format_page(), view=self)
@@ -124,9 +133,12 @@ class UpgradeView(discord.ui.View):
 
             ok, missing = await has_requirements(self.user_id, reqs, user_obj=user)
             if not ok:
-                lines = [f"{rar} ({need} more needed)" for rar, need in missing.items()]
+                lines = [
+                    f"{get_item_display_name(rar)} ({need:,} more needed)"
+                    for rar, need in missing.items()
+                ]
                 return await interaction.response.send_message(
-                    "❌ You don't have enough items:\n" + "\n".join(lines), ephemeral=True
+                    "❌ Missing items:\n" + "\n".join(lines), ephemeral=True
                 )
 
             async with db.transaction():
@@ -258,6 +270,8 @@ class UpgradeView(discord.ui.View):
             color = discord.Color.blurple()
         elif self.category == "clover":
             color = discord.Color.gold()
+        elif self.category == "industry":
+            color = discord.Color.orange()
         else:
             color = discord.Color.blue()
 
@@ -316,8 +330,8 @@ class UpgradeView(discord.ui.View):
             for item, need in reqs.items():
                 have = await get_item_count(self.user_id, item, user_obj=user)
                 mark = "✅" if have >= need else "❌"
-                display_name = RARITY_ID_TO_NAME.get(item, item.capitalize())
-                lines.append(f"{mark} {display_name}: {have}/{need}")
+                display_name = get_item_display_name(item)
+                lines.append(f"{mark} {display_name}: {have:,}/{need:,}")
             embed.add_field(name="Next Tier Cost", value="\n".join(lines), inline=False)
         else:
             embed.add_field(name="Next Tier Cost", value="Maxed Out!", inline=False)

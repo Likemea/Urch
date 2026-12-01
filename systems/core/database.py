@@ -98,26 +98,27 @@ class Database:
                 clovers_earned INTEGER DEFAULT 0,
                 luck_override REAL,
                 autoroll_active BOOLEAN DEFAULT 0,
-                pit_luck REAL DEFAULT 0.0
+                pit_luck REAL DEFAULT 0.0,
+                autoroll_fuel_type TEXT,
+                autoroll_fuel_seconds REAL DEFAULT 0.0,
+                autoroll_fuel_burned REAL DEFAULT 0.0
             )
         """):
             pass
 
-        try:
-            async with self.conn.execute(
-                "ALTER TABLE users ADD COLUMN autoroll_active BOOLEAN DEFAULT 0"
-            ):
+        for alter_sql in (
+            "ALTER TABLE users ADD COLUMN autoroll_active BOOLEAN DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN pit_luck REAL DEFAULT 0.0",
+            "ALTER TABLE users ADD COLUMN autoroll_fuel_type TEXT",
+            "ALTER TABLE users ADD COLUMN autoroll_fuel_seconds REAL DEFAULT 0.0",
+            "ALTER TABLE users ADD COLUMN autoroll_fuel_burned REAL DEFAULT 0.0",
+        ):
+            try:
+                async with self.conn.execute(alter_sql):
+                    pass
+                await self.conn.commit()
+            except aiosqlite.OperationalError:
                 pass
-            await self.conn.commit()
-        except aiosqlite.OperationalError:
-            pass
-
-        try:
-            async with self.conn.execute("ALTER TABLE users ADD COLUMN pit_luck REAL DEFAULT 0.0"):
-                pass
-            await self.conn.commit()
-        except aiosqlite.OperationalError:
-            pass
 
         # User inventory table
         async with self.conn.execute("""
@@ -255,8 +256,39 @@ class Database:
         ):
             pass
 
+        async with self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS industrial_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                machine TEXT NOT NULL,
+                slot_idx INTEGER NOT NULL,
+                recipe_id TEXT NOT NULL,
+                qty INTEGER NOT NULL,
+                fuel_tier INTEGER DEFAULT 0,
+                fuel_cost INTEGER DEFAULT 0,
+                started_at REAL NOT NULL,
+                ends_at REAL NOT NULL,
+                unit_seconds REAL NOT NULL,
+                UNIQUE(user_id, machine, slot_idx)
+            )
+        """):
+            pass
+        async with self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_industrial_jobs_user ON industrial_jobs (user_id, machine)"
+        ):
+            pass
+
+        async with self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS bot_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """):
+            pass
+
         await self.conn.commit()
         await self._sanitize_glitched_potions()
+        await self._migrate_v16_industrialization()
         logger.info("Database initialized successfully")
 
     async def _commit_if_not_in_tx(self):
@@ -383,6 +415,59 @@ class Database:
                     logger.info(f"Sanitized {len(updates)} glitched potion entries in database.")
         except Exception as e:
             logger.warning(f"Error while sanitizing glitched potions: {e}")
+
+    async def _migrate_v16_industrialization(self):
+        """One-time migration: pauses legacy autorollers and grants a starter fuel pack."""
+        try:
+            async with self._lock:
+                async with self.conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = 'v16_industrialization_migrated'"
+                ) as cur:
+                    if await cur.fetchone():
+                        return
+
+                async with self.transaction():
+                    async with self.conn.execute(
+                        """
+                        SELECT DISTINCT u.user_id
+                        FROM users u
+                        LEFT JOIN user_upgrades upg
+                            ON u.user_id = upg.user_id
+                            AND upg.category = 'roll'
+                            AND upg.upgrade_key = 'autoroll_unlock'
+                            AND upg.tier >= 1
+                        WHERE u.autoroll_active = 1 OR upg.user_id IS NOT NULL
+                        """
+                    ) as cur:
+                        rows = await cur.fetchall()
+                        migrated_users = [row["user_id"] for row in rows]
+
+                    if migrated_users:
+                        await self.conn.execute(
+                            "UPDATE users SET autoroll_active = 0 WHERE autoroll_active = 1"
+                        )
+                        starter_rows = []
+                        for uid in migrated_users:
+                            starter_rows.append((uid, "cfuel_mk1", 12))
+                            starter_rows.append((uid, "ref_fuel_t1", 20))
+                        await self.conn.executemany(
+                            """
+                            INSERT INTO user_currencies (user_id, currency_type, amount)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(user_id, currency_type) DO UPDATE SET
+                                amount = amount + excluded.amount
+                            """,
+                            starter_rows,
+                        )
+                        logger.info(
+                            f"v1.6 migration: paused autoroll and granted starter fuel to {len(migrated_users)} users."
+                        )
+
+                    await self.conn.execute(
+                        "INSERT OR REPLACE INTO bot_meta (key, value) VALUES ('v16_industrialization_migrated', '1')"
+                    )
+        except Exception as e:
+            logger.warning(f"Error during v1.6 industrialization migration: {e}")
 
     async def _check_conn(self):
         if not self.conn:
@@ -519,6 +604,13 @@ class Database:
                     return None
                 user_data = dict(user_row)
                 user_data["pit_luck"] = float(user_data.get("pit_luck") or 0.0)
+                user_data["autoroll_fuel_type"] = user_data.get("autoroll_fuel_type")
+                user_data["autoroll_fuel_seconds"] = float(
+                    user_data.get("autoroll_fuel_seconds") or 0.0
+                )
+                user_data["autoroll_fuel_burned"] = float(
+                    user_data.get("autoroll_fuel_burned") or 0.0
+                )
 
             async with self.conn.execute(
                 "SELECT item_name, quantity, discovered FROM user_inventory WHERE user_id = ?",
@@ -539,7 +631,7 @@ class Database:
                 (user_id,),
             ) as cursor:
                 upg_rows = await cursor.fetchall()
-                upgrades = {"luck": {}, "roll": {}, "clover": {}}
+                upgrades = {"luck": {}, "roll": {}, "clover": {}, "industry": {}}
                 for row in upg_rows:
                     if row["category"] not in upgrades:
                         upgrades[row["category"]] = {}
@@ -566,8 +658,9 @@ class Database:
                     """
                     INSERT INTO users 
                     (user_id, roll_count, highscore, luck_multi, max_luck, clover_multi, 
-                        clover_every, clovers_earned, luck_override, autoroll_active, pit_luck)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        clover_every, clovers_earned, luck_override, autoroll_active, pit_luck,
+                        autoroll_fuel_type, autoroll_fuel_seconds, autoroll_fuel_burned)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(user_id) DO UPDATE SET
                         roll_count = excluded.roll_count,
                         highscore = excluded.highscore,
@@ -578,7 +671,10 @@ class Database:
                         clovers_earned = excluded.clovers_earned,
                         luck_override = excluded.luck_override,
                         autoroll_active = excluded.autoroll_active,
-                        pit_luck = excluded.pit_luck
+                        pit_luck = excluded.pit_luck,
+                        autoroll_fuel_type = excluded.autoroll_fuel_type,
+                        autoroll_fuel_seconds = excluded.autoroll_fuel_seconds,
+                        autoroll_fuel_burned = excluded.autoroll_fuel_burned
                 """,
                     (
                         user_id,
@@ -592,6 +688,9 @@ class Database:
                         data.get("luck_override"),
                         data.get("autoroll_active", 0),
                         float(data.get("pit_luck", 0.0) or 0.0),
+                        data.get("autoroll_fuel_type"),
+                        float(data.get("autoroll_fuel_seconds", 0.0) or 0.0),
+                        float(data.get("autoroll_fuel_burned", 0.0) or 0.0),
                     ),
                 ):
                     pass
@@ -698,6 +797,218 @@ class Database:
             ):
                 await self._commit_if_not_in_tx()
 
+    async def update_autoroll_fuel(
+        self,
+        user_id: str,
+        fuel_type: Optional[str],
+        fuel_seconds: float,
+        fuel_burned: float,
+        autoroll_active: Optional[bool] = None,
+    ):
+        await self._check_conn()
+        async with self._lock:
+            if autoroll_active is None:
+                await self.conn.execute(
+                    """
+                    UPDATE users
+                    SET autoroll_fuel_type = ?, autoroll_fuel_seconds = ?, autoroll_fuel_burned = ?
+                    WHERE user_id = ?
+                    """,
+                    (fuel_type, float(fuel_seconds), float(fuel_burned), user_id),
+                )
+            else:
+                await self.conn.execute(
+                    """
+                    UPDATE users
+                    SET autoroll_fuel_type = ?, autoroll_fuel_seconds = ?, autoroll_fuel_burned = ?,
+                        autoroll_active = ?
+                    WHERE user_id = ?
+                    """,
+                    (
+                        fuel_type,
+                        float(fuel_seconds),
+                        float(fuel_burned),
+                        1 if autoroll_active else 0,
+                        user_id,
+                    ),
+                )
+            await self._commit_if_not_in_tx()
+
+    async def get_industrial_jobs(
+        self, user_id: str, machine: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        await self._check_conn()
+        async with self._lock:
+            if machine:
+                sql = (
+                    "SELECT * FROM industrial_jobs WHERE user_id = ? AND machine = ? "
+                    "ORDER BY slot_idx ASC"
+                )
+                params = (user_id, machine)
+            else:
+                sql = (
+                    "SELECT * FROM industrial_jobs WHERE user_id = ? ORDER BY machine, slot_idx ASC"
+                )
+                params = (user_id,)
+            async with self.conn.execute(sql, params) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(r) for r in rows]
+
+    async def create_industrial_job(
+        self,
+        user_id: str,
+        machine: str,
+        slot_idx: int,
+        recipe_id: str,
+        qty: int,
+        fuel_tier: int,
+        fuel_cost: int,
+        started_at: float,
+        ends_at: float,
+        unit_seconds: float,
+    ) -> int:
+        await self._check_conn()
+        async with self._lock:
+            async with self.conn.execute(
+                """
+                INSERT INTO industrial_jobs (
+                    user_id, machine, slot_idx, recipe_id, qty,
+                    fuel_tier, fuel_cost, started_at, ends_at, unit_seconds
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    machine,
+                    int(slot_idx),
+                    recipe_id,
+                    int(qty),
+                    int(fuel_tier),
+                    int(fuel_cost),
+                    float(started_at),
+                    float(ends_at),
+                    float(unit_seconds),
+                ),
+            ) as cursor:
+                await self._commit_if_not_in_tx()
+                return int(cursor.lastrowid)
+
+    async def delete_industrial_job(self, job_id: int, user_id: str) -> bool:
+        await self._check_conn()
+        async with self._lock:
+            async with self.conn.execute(
+                "DELETE FROM industrial_jobs WHERE id = ? AND user_id = ?",
+                (int(job_id), user_id),
+            ) as cursor:
+                await self._commit_if_not_in_tx()
+                return cursor.rowcount > 0
+
+    async def update_autoroll_fuel(
+        self,
+        user_id: str,
+        fuel_type: Optional[str],
+        fuel_seconds: float,
+        fuel_burned: float,
+        autoroll_active: Optional[bool] = None,
+    ):
+        await self._check_conn()
+        async with self._lock:
+            if autoroll_active is None:
+                await self.conn.execute(
+                    """
+                    UPDATE users
+                    SET autoroll_fuel_type = ?, autoroll_fuel_seconds = ?, autoroll_fuel_burned = ?
+                    WHERE user_id = ?
+                    """,
+                    (fuel_type, float(fuel_seconds), float(fuel_burned), user_id),
+                )
+            else:
+                await self.conn.execute(
+                    """
+                    UPDATE users
+                    SET autoroll_fuel_type = ?, autoroll_fuel_seconds = ?, autoroll_fuel_burned = ?,
+                        autoroll_active = ?
+                    WHERE user_id = ?
+                    """,
+                    (
+                        fuel_type,
+                        float(fuel_seconds),
+                        float(fuel_burned),
+                        1 if autoroll_active else 0,
+                        user_id,
+                    ),
+                )
+            await self._commit_if_not_in_tx()
+
+    async def get_industrial_jobs(
+        self, user_id: str, machine: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        await self._check_conn()
+        async with self._lock:
+            if machine:
+                sql = (
+                    "SELECT * FROM industrial_jobs WHERE user_id = ? AND machine = ? "
+                    "ORDER BY slot_idx ASC"
+                )
+                params = (user_id, machine)
+            else:
+                sql = (
+                    "SELECT * FROM industrial_jobs WHERE user_id = ? ORDER BY machine, slot_idx ASC"
+                )
+                params = (user_id,)
+            async with self.conn.execute(sql, params) as cursor:
+                rows = await cursor.fetchall()
+                return [dict(r) for r in rows]
+
+    async def create_industrial_job(
+        self,
+        user_id: str,
+        machine: str,
+        slot_idx: int,
+        recipe_id: str,
+        qty: int,
+        fuel_tier: int,
+        fuel_cost: int,
+        started_at: float,
+        ends_at: float,
+        unit_seconds: float,
+    ) -> int:
+        await self._check_conn()
+        async with self._lock:
+            async with self.conn.execute(
+                """
+                INSERT INTO industrial_jobs (
+                    user_id, machine, slot_idx, recipe_id, qty,
+                    fuel_tier, fuel_cost, started_at, ends_at, unit_seconds
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    machine,
+                    int(slot_idx),
+                    recipe_id,
+                    int(qty),
+                    int(fuel_tier),
+                    int(fuel_cost),
+                    float(started_at),
+                    float(ends_at),
+                    float(unit_seconds),
+                ),
+            ) as cursor:
+                await self._commit_if_not_in_tx()
+                return int(cursor.lastrowid)
+
+    async def delete_industrial_job(self, job_id: int, user_id: str) -> bool:
+        await self._check_conn()
+        async with self._lock:
+            async with self.conn.execute(
+                "DELETE FROM industrial_jobs WHERE id = ? AND user_id = ?",
+                (int(job_id), user_id),
+            ) as cursor:
+                await self._commit_if_not_in_tx()
+                return cursor.rowcount > 0
+
     async def bulk_update_autoroll(self, updates: List[Dict[str, Any]]):
         """Bulk update user data for autoroll and manual roll delta processing"""
         if not updates:
@@ -707,27 +1018,56 @@ class Database:
             async with self.transaction():
                 for up in updates:
                     user_id = up["user_id"]
-                    # Update users table
-                    async with self.conn.execute(
-                        """
-                        UPDATE users SET 
-                            roll_count = ?, 
-                            highscore = ?, 
-                            luck_multi = ?, 
-                            max_luck = ?,
-                            clovers_earned = ?
-                        WHERE user_id = ?
-                    """,
-                        (
-                            up["roll_count"],
-                            up["highscore"],
-                            up["luck_multi"],
-                            up["max_luck"],
-                            up["clovers_earned"],
-                            user_id,
-                        ),
-                    ):
-                        pass
+                    if "autoroll_fuel_seconds" in up:
+                        async with self.conn.execute(
+                            """
+                            UPDATE users SET
+                                roll_count = ?,
+                                highscore = ?,
+                                luck_multi = ?,
+                                max_luck = ?,
+                                clovers_earned = ?,
+                                autoroll_active = ?,
+                                autoroll_fuel_type = ?,
+                                autoroll_fuel_seconds = ?,
+                                autoroll_fuel_burned = ?
+                            WHERE user_id = ?
+                            """,
+                            (
+                                up["roll_count"],
+                                up["highscore"],
+                                up["luck_multi"],
+                                up["max_luck"],
+                                up["clovers_earned"],
+                                1 if up.get("autoroll_active", True) else 0,
+                                up.get("autoroll_fuel_type"),
+                                float(up["autoroll_fuel_seconds"]),
+                                float(up.get("autoroll_fuel_burned", 0.0)),
+                                user_id,
+                            ),
+                        ):
+                            pass
+                    else:
+                        async with self.conn.execute(
+                            """
+                            UPDATE users SET 
+                                roll_count = ?, 
+                                highscore = ?, 
+                                luck_multi = ?, 
+                                max_luck = ?,
+                                clovers_earned = ?
+                            WHERE user_id = ?
+                        """,
+                            (
+                                up["roll_count"],
+                                up["highscore"],
+                                up["luck_multi"],
+                                up["max_luck"],
+                                up["clovers_earned"],
+                                user_id,
+                            ),
+                        ):
+                            pass
 
                     # Update inventory in a single executemany batch
                     inv_diff = up.get("inventory_diff")

@@ -267,6 +267,7 @@ class PitView(discord.ui.View):
         bot=None,
         pit_tier: int = 0,
         pit_luck: float = 0.0,
+        pit_yield_mult: float = 1.0,
     ):
         super().__init__(timeout=240)
         self.user_id = str(user_id)
@@ -274,6 +275,7 @@ class PitView(discord.ui.View):
         self.bot = bot
         self.pit_tier = int(pit_tier)
         self.pit_luck = float(pit_luck)
+        self.pit_yield_mult = float(pit_yield_mult)
 
         self.qty_mode_idx = 0  # Default: "keep_one"
         self.custom_qty: int | None = None
@@ -493,7 +495,9 @@ class PitView(discord.ui.View):
                 inline=True,
             )
             if self.pit_tier >= 1:
-                luck_gain = calculate_pit_luck_gain(total_val, self.pit_tier)
+                luck_gain = round(
+                    calculate_pit_luck_gain(total_val, self.pit_tier) * self.pit_yield_mult, 4
+                )
                 embed.add_field(
                     name="🍀 Pit Luck",
                     value=f"**+{format_number(luck_gain)}**",
@@ -636,11 +640,17 @@ class PitView(discord.ui.View):
                 )
 
             pit_tier = int(((user.get("upgrades") or {}).get("luck") or {}).get("pit_luck", 0))
+            smelter_tier = int(
+                ((user.get("upgrades") or {}).get("industry") or {}).get("pit_smelter", 0)
+            )
             self.pit_tier = pit_tier
+            self.pit_yield_mult = 1.0 + (0.25 * smelter_tier)
 
             luck_gained = 0.0
             if pit_tier >= 1:
-                luck_gained = calculate_pit_luck_gain(total_value, pit_tier)
+                luck_gained = round(
+                    calculate_pit_luck_gain(total_value, pit_tier) * self.pit_yield_mult, 4
+                )
 
             forged_rarity, _tier_one_in, _tied = match
             total_sacrificed_count = sum(actual_deductions.values())
@@ -699,7 +709,9 @@ class PitCommand(commands.Cog):
         user = await get_user_data(user_id)
         inventory = (user or {}).get("inventory") or {}
         luck_upgs = ((user or {}).get("upgrades") or {}).get("luck") or {}
+        ind_upgs = ((user or {}).get("upgrades") or {}).get("industry") or {}
         pit_tier = int(luck_upgs.get("pit_luck", 0))
+        pit_yield_mult = 1.0 + (0.25 * int(ind_upgs.get("pit_smelter", 0)))
         pit_luck = float((user or {}).get("pit_luck", 0.0))
 
         valid_items = {k: v for k, v in inventory.items() if v > 0 and k in RARITY_INDEX_MAP}
@@ -715,6 +727,7 @@ class PitCommand(commands.Cog):
             bot=self.bot,
             pit_tier=pit_tier,
             pit_luck=pit_luck,
+            pit_yield_mult=pit_yield_mult,
         )
         embed = view.format_embed()
         await interaction.response.send_message(embed=embed, view=view)

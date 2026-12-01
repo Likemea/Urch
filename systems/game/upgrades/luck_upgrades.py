@@ -303,7 +303,7 @@ LUCK_UPGRADES = {
     "exp_luck": {
         "name": "📈 Exponential Luck",
         "description": "rarity^(🍀0.2*tier)",
-        "max_tier": 18,
+        "max_tier": 22,
         "requirements": {
             1: {"common": 24, "uncommon": 16, "rare": 12, "epic": 8},
             2: {"nice": 10, "poop": 10, "legendary": 5},
@@ -438,13 +438,41 @@ LUCK_UPGRADES = {
                 "supernova": 1,
                 "knowledge": 1,
             },  # 734.00Qa diff
+            19: {
+                "lutetium_alloy": 4,
+                "scalar": 3,
+                "64_bit": 2,
+                "hyperversal": 2,
+                "vector": 1,
+            },
+            20: {
+                "starium_plate": 6,
+                "radium_cell": 4,
+                "acceleratium": 3,
+                "teraversal": 2,
+                "aquatic": 1,
+            },
+            21: {
+                "comettium_rod": 6,
+                "starium_plate": 10,
+                "plasmatium": 3,
+                "starium": 2,
+                "wow": 1,
+            },
+            22: {
+                "neutron_plate": 10,
+                "comettium_rod": 10,
+                "super_comettium": 2,
+                "octessence": 1,
+                "ton618": 1,
+            },
         },
         "effect": lambda tier, user: {},
     },
     "checklist_luck": {
         "name": "📋 Checklist Luck",
         "description": "Multiplies your luck based on how many rarities you've discovered.\nFormula: `1.0 + (rarities_discovered * 0.001 * tier)`",
-        "max_tier": 7,
+        "max_tier": 12,
         "requirements": {
             1: {"unfathomable": 10, "miner": 5, "amazing": 3},
             2: {"steel": 5, "easy": 5},
@@ -469,6 +497,11 @@ LUCK_UPGRADES = {
                 "failure": 20,
                 "planetary": 10,
             },
+            8: {"solder": 6, "lead_glass": 6, "matter": 4, "osmium": 2},
+            9: {"osmiridium": 8, "cryo_cell": 6, "perfect": 3, "omniversal": 2},
+            10: {"lithium_battery": 8, "lutetium_alloy": 8, "vector": 2, "frost_king": 2},
+            11: {"radium_cell": 10, "starium_plate": 10, "aquatic": 2, "petaversal": 2},
+            12: {"comettium_rod": 10, "neutron_plate": 10, "wow": 2, "octessence": 1},
         },
         "effect": lambda tier, user: {
             "exp_bonus": 1.0 + (len(user.get("discovered") or {}) * 0.001 * tier)

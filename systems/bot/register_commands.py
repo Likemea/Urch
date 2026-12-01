@@ -28,7 +28,7 @@ commands = [
     {
         "name": "autoroll",
         "type": 1,
-        "description": "Toggle background rolling",
+        "description": "Manage autoroll and Clover Fuel tank",
         "integration_types": INTEGRATION_TYPES,
         "contexts": CONTEXTS,
     },
@@ -211,43 +211,16 @@ commands = [
     {
         "name": "refinery",
         "type": 1,
-        "description": "Refine Items or Compounds",
+        "description": "Refine compounds and Clover Fuel",
         "integration_types": INTEGRATION_TYPES,
         "contexts": CONTEXTS,
-        "options": [
-            {
-                "name": "view",
-                "description": "View Recipes",
-                "type": 1,  # SUB COMMAND
-            },
-            {
-                "name": "fuel",
-                "description": "View your current fuel amounts",
-                "type": 1,  # SUB COMMAND
-            },
-            {
-                "name": "craft",
-                "description": "Refine Items or Compounds",
-                "type": 1,  # SUB COMMAND
-                "options": [
-                    {
-                        "name": "recipe_id",
-                        "description": "The recipe ID of the item to craft",
-                        "type": 3,  # STRING
-                        "required": True,
-                        "autocomplete": True,
-                    },
-                    {
-                        "name": "amount",
-                        "description": "The amount of items to craft (1-1,000,000)",
-                        "type": 4,  # INTEGER
-                        "required": False,
-                        "min_value": 1,
-                        "max_value": 1000000,
-                    },
-                ],
-            },
-        ],
+    },
+    {
+        "name": "forge",
+        "type": 1,
+        "description": "Upgrade Refinery Fuel in the Thermal Forge",
+        "integration_types": INTEGRATION_TYPES,
+        "contexts": CONTEXTS,
     },
     {
         "name": "biome",

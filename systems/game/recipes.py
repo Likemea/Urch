@@ -55,7 +55,7 @@ POTION_RECIPES = {
     },
     "overclock_potion": {
         "name": "🌀 Overclock Potion",
-        "description": "+200% Luck and 2x Clovers to ALL rolls for 10 minutes.",
+        "description": "+200% Luck on all rolls and 2x manual Clovers for 10 minutes.",
         "reqs": {
             "clovers": 800,
         },
@@ -96,6 +96,39 @@ POTION_RECIPES = {
             "extra_rolls": 0,
             "dupe_chance": 0.25,
             "dupe_min_one_in": 1_000_000,
+        },
+    },
+    "overdrive_serum": {
+        "name": "⚙️ Overdrive Serum",
+        "description": "25x Luck and +3 Extra Rolls for the next 15 manual rolls.",
+        "reqs": {
+            "clovers": 25000,
+            "osmiridium": 1,
+        },
+        "buff": {
+            "type": "charges",
+            "charges": 15,
+            "targets": ["manual"],
+            "luck_mult": 25.0,
+            "clover_mult": 1.0,
+            "extra_rolls": 3,
+        },
+    },
+    "clover_surge": {
+        "name": "☘ Clover Surge",
+        "description": "5x manual Clovers and 2x Crude Oil drops for 10 minutes.",
+        "reqs": {
+            "clovers": 50000,
+            "radium_cell": 1,
+        },
+        "buff": {
+            "type": "duration",
+            "duration_seconds": 600,
+            "targets": ["manual"],
+            "luck_mult": 1.0,
+            "clover_mult": 5.0,
+            "fuel_mult": 2.0,
+            "extra_rolls": 0,
         },
     },
 }
