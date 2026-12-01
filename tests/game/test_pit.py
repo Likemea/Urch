@@ -12,6 +12,7 @@ import pytest
 from systems.bot.commands.pit import (
     PIT_SACRIFICE_EFFICIENCY,
     RARITY_NAME_TO_ID,
+    PitQuantityModal,
     PitView,
     calculate_sacrifice_qty,
     find_closest_rarity_for_value,
@@ -39,6 +40,14 @@ def test_pit_calculate_sacrifice_qty_modes():
     assert calculate_sacrifice_qty(1, "all") == 1
     assert calculate_sacrifice_qty(10, "half") == 5
     assert calculate_sacrifice_qty(1, "half") == 1
+    assert calculate_sacrifice_qty(0, "one") == 0
+    assert calculate_sacrifice_qty(1, "one") == 1
+    assert calculate_sacrifice_qty(4, "one") == 1
+    assert calculate_sacrifice_qty(4, "keep_one", custom_qty=1) == 1
+    assert calculate_sacrifice_qty(4, "keep_one", custom_qty=3) == 3
+    assert calculate_sacrifice_qty(4, "keep_one", custom_qty=10) == 4
+    assert calculate_sacrifice_qty(4, "all", custom_qty=0) == 0
+    assert calculate_sacrifice_qty(4, "all", custom_qty=-2) == 0
 
 
 def test_pit_100_x_1t_gives_100t_rarity():
@@ -382,3 +391,87 @@ async def test_pit_single_highest_rarity_cannot_refund_itself(monkeypatch):
     assert forged_name != exode_name
     forged_val = RARITY_VALS[RARITY_NAME_TO_ID[forged_name]]
     assert forged_val < 10000.0
+
+
+@pytest.mark.asyncio
+async def test_pit_mode_one_and_custom_qty_flow(monkeypatch):
+    from systems.core import database
+
+    # Ruby (1 in 512) shares its tier with Emerald, so exclude_single_same prevents refunding Ruby.
+    ruby_name = RARITY_DICT["ruby"]
+    fake_user = {
+        "inventory": {ruby_name: 4},
+        "discovered": {ruby_name: True},
+        "upgrades": {"luck": {"pit_luck": 0}},
+        "pit_luck": 0.0,
+        "highscore": ruby_name,
+    }
+
+    async def mock_ensure_user(user_id):
+        return fake_user
+
+    async def mock_save_user_data(user_id, data):
+        return True
+
+    @asynccontextmanager
+    async def mock_lock(user_id):
+        yield
+
+    @asynccontextmanager
+    async def mock_transaction():
+        yield
+
+    monkeypatch.setattr("systems.bot.commands.pit.ensure_user", mock_ensure_user)
+    monkeypatch.setattr("systems.bot.commands.pit.save_user_data", mock_save_user_data)
+    monkeypatch.setattr(database.db, "lock_user", mock_lock)
+    monkeypatch.setattr(database.db, "transaction", mock_transaction)
+
+    view = PitView("user1", fake_user["inventory"])
+    view.selected_ids.add("ruby")
+
+    inter = MagicMock()
+    inter.user.id = "user1"
+    inter.response.send_message = AsyncMock()
+    inter.response.edit_message = AsyncMock()
+
+    # Cycle keep_one -> all -> half -> one
+    for _ in range(3):
+        await view.on_cycle_mode(inter)
+    assert view.qty_mode == "one"
+    plan, _ = view.compute_sacrifice_plan()
+    assert plan[0][1] == 1
+
+    await view.on_confirm_sacrifice(inter)
+    assert fake_user["inventory"][ruby_name] == 3
+
+    # Custom quantity modal validation + clamping
+    modal = PitQuantityModal(view)
+    modal.amount._value = "0"
+    await modal.on_submit(inter)
+    assert view.custom_qty is None
+    inter.response.send_message.assert_awaited_with(
+        "Enter a whole number greater than 0.", ephemeral=True
+    )
+
+    other_inter = MagicMock()
+    other_inter.user.id = "intruder"
+    other_inter.response.send_message = AsyncMock()
+    await modal.on_submit(other_inter)
+    other_inter.response.send_message.assert_awaited_with("This isn't your menu.", ephemeral=True)
+
+    modal.amount._value = "2"
+    await modal.on_submit(inter)
+    assert view.custom_qty == 2
+    assert "Qty: 2" in (view.format_embed().footer.text or "")
+
+    view.selected_ids.add("ruby")
+    plan, _ = view.compute_sacrifice_plan()
+    assert plan[0][1] == 2
+
+    await view.on_confirm_sacrifice(inter)
+    assert fake_user["inventory"][ruby_name] == 1
+
+    # Clicking Mode clears custom_qty without skipping the current preset mode ("one")
+    await view.on_cycle_mode(inter)
+    assert view.custom_qty is None
+    assert view.qty_mode == "one"

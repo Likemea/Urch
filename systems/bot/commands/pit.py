@@ -32,18 +32,26 @@ QUANTITY_MODES = [
     ("keep_one", "🛡️ Mode: Keep 1"),
     ("all", "💥 Mode: All"),
     ("half", "⚖️ Mode: Half"),
+    ("one", "1️⃣ Mode: One"),
 ]
 
 
-def calculate_sacrifice_qty(owned: int, mode: str) -> int:
-    """Calculates how many copies of a rarity to sacrifice for the given mode."""
+def calculate_sacrifice_qty(
+    owned: int,
+    mode: str,
+    custom_qty: int | None = None,
+) -> int:
+    """Returns copies to sacrifice for the active mode or custom cap."""
     if owned <= 0:
         return 0
+    if custom_qty is not None:
+        return min(owned, max(0, int(custom_qty)))
     if mode == "keep_one":
         return max(0, owned - 1)
     if mode == "half":
-        return max(1, owned // 2) if owned >= 1 else 0
-    # "all"
+        return max(1, owned // 2)
+    if mode == "one":
+        return 1
     return owned
 
 
@@ -147,7 +155,9 @@ class PitRaritySelect(discord.ui.Select):
 
         for rarity_name, count in page_items[:25]:
             rid = RARITY_NAME_TO_ID.get(rarity_name, rarity_name)
-            sac_qty = calculate_sacrifice_qty(count, pit_view.qty_mode)
+            sac_qty = calculate_sacrifice_qty(
+                count, pit_view.qty_mode, custom_qty=pit_view.custom_qty
+            )
             one_in = RARITY_NAME_TO_ONE_IN.get(rarity_name, 2.0)
             val_Contribution = sac_qty * one_in * PIT_SACRIFICE_EFFICIENCY
 
@@ -212,6 +222,43 @@ class PitRaritySelect(discord.ui.Select):
         )
 
 
+class PitQuantityModal(discord.ui.Modal, title="Custom Pit Quantity"):
+    amount = discord.ui.TextInput(
+        label="Amount per rarity",
+        placeholder="e.g. 1, 5, 25",
+        required=True,
+        max_length=12,
+    )
+
+    def __init__(self, pit_view: "PitView"):
+        super().__init__()
+        self.pit_view = pit_view
+        if pit_view.custom_qty is not None:
+            self.amount.default = str(pit_view.custom_qty)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if str(interaction.user.id) != self.pit_view.user_id:
+            return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
+
+        raw = str(self.amount.value).replace(",", "").strip()
+        try:
+            qty = int(raw)
+        except ValueError:
+            qty = 0
+
+        if qty <= 0:
+            return await interaction.response.send_message(
+                "Enter a whole number greater than 0.", ephemeral=True
+            )
+
+        self.pit_view.custom_qty = qty
+        self.pit_view.last_result_banner = None
+        self.pit_view.rebuild_components()
+        await interaction.response.edit_message(
+            embed=self.pit_view.format_embed(), view=self.pit_view
+        )
+
+
 class PitView(discord.ui.View):
     def __init__(
         self,
@@ -229,6 +276,7 @@ class PitView(discord.ui.View):
         self.pit_luck = float(pit_luck)
 
         self.qty_mode_idx = 0  # Default: "keep_one"
+        self.custom_qty: int | None = None
         self.sort_ascending = True  # Default: Lowest rarity first (easiest to dump junk)
         self.page = 0
         self.items_per_page = 25
@@ -244,6 +292,12 @@ class PitView(discord.ui.View):
     @property
     def qty_mode_label(self) -> str:
         return QUANTITY_MODES[self.qty_mode_idx][1]
+
+    @property
+    def active_qty_label(self) -> str:
+        if self.custom_qty is not None:
+            return f"🔢 Qty: {self.custom_qty:,}"
+        return self.qty_mode_label
 
     def sorted_inventory_items(self) -> list[tuple[str, int]]:
         valid = [
@@ -286,7 +340,7 @@ class PitView(discord.ui.View):
 
         for r_name in selected_names:
             owned = self.inventory.get(r_name, 0)
-            sac_qty = calculate_sacrifice_qty(owned, self.qty_mode)
+            sac_qty = calculate_sacrifice_qty(owned, self.qty_mode, custom_qty=self.custom_qty)
             if sac_qty <= 0:
                 continue
             one_in = RARITY_NAME_TO_ONE_IN.get(r_name, 2.0)
@@ -327,12 +381,30 @@ class PitView(discord.ui.View):
         sort_btn.callback = self.on_toggle_sort
         self.add_item(sort_btn)
 
-        # Row 2: Mode, Select Page, Clear
+        # Row 2: Mode, Custom Qty, Select Page, Clear
         mode_btn = discord.ui.Button(
-            label=self.qty_mode_label, style=discord.ButtonStyle.primary, row=2
+            label=self.qty_mode_label,
+            style=(
+                discord.ButtonStyle.secondary
+                if self.custom_qty is not None
+                else discord.ButtonStyle.primary
+            ),
+            row=2,
         )
         mode_btn.callback = self.on_cycle_mode
         self.add_item(mode_btn)
+
+        custom_qty_btn = discord.ui.Button(
+            label=f"🔢 {self.custom_qty:,}" if self.custom_qty is not None else "🔢 Amount",
+            style=(
+                discord.ButtonStyle.primary
+                if self.custom_qty is not None
+                else discord.ButtonStyle.secondary
+            ),
+            row=2,
+        )
+        custom_qty_btn.callback = self.on_set_custom_qty
+        self.add_item(custom_qty_btn)
 
         sel_page_btn = discord.ui.Button(
             label="☑️ Select Page",
@@ -428,7 +500,7 @@ class PitView(discord.ui.View):
                     inline=True,
                 )
         else:
-            if self.selected_ids and self.qty_mode == "keep_one":
+            if self.selected_ids and self.custom_qty is None and self.qty_mode == "keep_one":
                 embed.add_field(
                     name="ℹ️ No Excess Copies",
                     value="You only own **1 copy** of the selected rarity with **Keep 1** mode active.",
@@ -441,7 +513,7 @@ class PitView(discord.ui.View):
                     inline=False,
                 )
 
-        footer_text = f"Page {self.page + 1}/{self.total_pages} • {self.qty_mode_label} • Selected types: {len(self.selected_ids)}"
+        footer_text = f"Page {self.page + 1}/{self.total_pages} • {self.active_qty_label} • Selected types: {len(self.selected_ids)}"
         if self.pit_tier >= 1:
             mult = get_pit_luck_multiplier(self.pit_tier)
             footer_text += f" • Pit Luck: T{self.pit_tier} ({format_number(mult)}x)"
@@ -479,10 +551,19 @@ class PitView(discord.ui.View):
     async def on_cycle_mode(self, interaction: discord.Interaction):
         if not await self._check_owner(interaction):
             return
-        self.qty_mode_idx = (self.qty_mode_idx + 1) % len(QUANTITY_MODES)
+        # Exiting custom quantity returns to the current preset mode without skipping it.
+        if self.custom_qty is not None:
+            self.custom_qty = None
+        else:
+            self.qty_mode_idx = (self.qty_mode_idx + 1) % len(QUANTITY_MODES)
         self.last_result_banner = None
         self.rebuild_components()
         await interaction.response.edit_message(embed=self.format_embed(), view=self)
+
+    async def on_set_custom_qty(self, interaction: discord.Interaction):
+        if not await self._check_owner(interaction):
+            return
+        await interaction.response.send_modal(PitQuantityModal(self))
 
     async def on_select_page(self, interaction: discord.Interaction):
         if not await self._check_owner(interaction):
@@ -520,7 +601,7 @@ class PitView(discord.ui.View):
                 if not r_name:
                     continue
                 owned = int(live_inv.get(r_name, 0))
-                sac_qty = calculate_sacrifice_qty(owned, self.qty_mode)
+                sac_qty = calculate_sacrifice_qty(owned, self.qty_mode, custom_qty=self.custom_qty)
                 if sac_qty <= 0:
                     continue
                 actual_deductions[r_name] = sac_qty
