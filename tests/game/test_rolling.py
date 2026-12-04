@@ -266,3 +266,44 @@ async def test_rarity_logger_webhook_caching():
     assert mock_channel.webhooks.await_count == 1
     assert mock_webhook.send.await_count == 2
     _WEBHOOK_CACHE.clear()
+
+
+@pytest.mark.asyncio
+async def test_leaderboard_handles_industry_and_custom_upgrade_categories_and_pit_luck(fresh_db):
+    """Verify leaderboard loads industry/future upgrade categories dynamically and includes pit_luck."""
+    await fresh_db.ensure_user("u_ind")
+    await fresh_db.ensure_user("u_base")
+
+    user_ind = await fresh_db.get_user_data("u_ind")
+    user_ind["luck_multi"] = 10.0
+    user_ind["pit_luck"] = 250.5
+    user_ind["upgrades"] = {
+        "luck": {"pit_luck": 1},
+        "roll": {},
+        "clover": {},
+        "industry": {"refinery_unlock": 1},
+    }
+    await fresh_db.save_user_data("u_ind", user_ind)
+
+    async with fresh_db._lock:
+        await fresh_db.conn.execute(
+            "INSERT INTO user_upgrades (user_id, category, upgrade_key, tier) VALUES (?, ?, ?, ?)",
+            ("u_ind", "future_cat", "proto_upg", 2),
+        )
+        await fresh_db.conn.commit()
+
+    user_base = await fresh_db.get_user_data("u_base")
+    user_base["luck_multi"] = 10.0
+    await fresh_db.save_user_data("u_base", user_base)
+
+    bot = MagicMock()
+    bot.db = fresh_db
+    view = LeaderboardView(bot)
+    view.category = "luck"
+
+    data = await view.get_leaderboard_data()
+    ranking = dict(data)
+
+    assert data[0][0] == "u_ind"
+    assert ranking["u_ind"] == pytest.approx(260.5)
+    assert ranking["u_base"] == pytest.approx(10.0)

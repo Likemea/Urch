@@ -133,7 +133,7 @@ class LeaderboardView(discord.ui.View):
         await active_db._check_conn()
         async with active_db._lock:
             async with active_db.conn.execute(
-                "SELECT user_id, roll_count, highscore, luck_multi, max_luck, clover_multi, clovers_earned, luck_override FROM users"
+                "SELECT user_id, roll_count, highscore, luck_multi, max_luck, clover_multi, clovers_earned, luck_override, pit_luck FROM users"
             ) as cursor:
                 users_rows = await cursor.fetchall()
                 users_map = {
@@ -145,6 +145,7 @@ class LeaderboardView(discord.ui.View):
                         "clover_multi": r[5],
                         "clovers_earned": r[6],
                         "luck_override": r[7],
+                        "pit_luck": r[8] if r[8] is not None else 0.0,
                     }
                     for r in users_rows
                 }
@@ -155,9 +156,7 @@ class LeaderboardView(discord.ui.View):
                 upgrades_rows = await cursor.fetchall()
                 upgrades_map = {}
                 for uid, cat, key, tier in upgrades_rows:
-                    if uid not in upgrades_map:
-                        upgrades_map[uid] = {"luck": {}, "roll": {}, "clover": {}}
-                    upgrades_map[uid][cat][key] = tier
+                    upgrades_map.setdefault(uid, {}).setdefault(cat, {})[key] = tier
 
             async with active_db.conn.execute(
                 "SELECT user_id, item_name FROM user_inventory WHERE discovered = 1"
@@ -183,6 +182,7 @@ class LeaderboardView(discord.ui.View):
                     "clovers_earned": data["clovers_earned"],
                     "roll_count": data["roll_count"],
                     "luck_override": data["luck_override"],
+                    "pit_luck": data["pit_luck"],
                 }
 
                 if data.get("luck_override") is not None:

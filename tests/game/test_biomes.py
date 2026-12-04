@@ -7,6 +7,7 @@ import time
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
+import discord
 from systems.core.database import db
 from systems.game import biomes
 from systems.game.biomes import (
@@ -20,7 +21,12 @@ from systems.game.biomes import (
 )
 from systems.bot.commands.biome import BiomeBrowserView, BiomeCommand
 from systems.game.raritylist import RARITIES
-from systems.game.utils import RARITY_ID_TO_NAME, roll_rarities
+from systems.game.utils import (
+    RARITY_ID_TO_NAME,
+    _WEBHOOK_CACHE,
+    log_biome_event,
+    roll_rarities,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -131,3 +137,34 @@ async def test_biome_command_and_browser():
     await view.switch_to_browse(inter)
     assert view.mode == "browse"
     inter.response.edit_message.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_log_biome_event_sends_embed_via_webhook():
+    """Verify log_biome_event passes all required webhook args and sends the biome embed."""
+    _WEBHOOK_CACHE.clear()
+    mock_webhook = MagicMock(spec=discord.Webhook)
+    mock_webhook.name = "Rarity Logger"
+    mock_webhook.send = AsyncMock()
+
+    mock_channel = MagicMock(spec=discord.TextChannel)
+    mock_channel.id = 123456789
+    mock_channel.name = "✨🎰・rare-rolls"
+    mock_channel.webhooks = AsyncMock(return_value=[mock_webhook])
+
+    mock_guild = MagicMock(spec=discord.Guild)
+    mock_guild.text_channels = [mock_channel]
+
+    mock_bot = MagicMock()
+    mock_bot.get_guild.return_value = mock_guild
+    mock_bot.user.display_avatar.url = "https://example.com/bot.png"
+
+    state = trigger_biome(biome_id="solar_flare", multiplier=5.0, duration_seconds=900)
+    await log_biome_event(mock_bot, state)
+
+    mock_webhook.send.assert_awaited_once()
+    send_kwargs = mock_webhook.send.call_args.kwargs
+    assert send_kwargs["username"] == "Rarity Logger"
+    assert send_kwargs["avatar_url"] == "https://example.com/bot.png"
+    assert "Solar Flare" in send_kwargs["embed"].title
+    _WEBHOOK_CACHE.clear()

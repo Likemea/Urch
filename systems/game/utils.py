@@ -512,7 +512,7 @@ async def process_autorolls(user_ids: List[str]):
     return rare_hits
 
 
-async def _send_via_rarity_logger_webhook(channel, embed, text, avatar_url=None):
+async def _send_via_rarity_logger_webhook(channel, embed, text=None, avatar_url=None):
     channel_id = getattr(channel, "id", None)
     webhook = _WEBHOOK_CACHE.get(channel_id) if channel_id is not None else None
 
@@ -649,7 +649,7 @@ async def log_biome_event(bot, biome_state: Dict[str, any]):
         embed.timestamp = discord.utils.utcnow()
 
         avatar_url = bot.user.display_avatar.url if getattr(bot, "user", None) else None
-        await _send_via_rarity_logger_webhook(channel, embed, avatar_url=avatar_url)
+        await _send_via_rarity_logger_webhook(channel, embed, None, avatar_url=avatar_url)
     except Exception as e:
         print(f"Failed to log biome event: {e}")
 
