@@ -3,11 +3,13 @@
 import json
 import time
 import uuid
+
 import discord
-from typing import Optional
-from systems.ai.functions.tools_schema import AGENT_TOOLS
+
 from systems.ai.functions.dispatcher import dispatch_tool_call
-from systems.ai.providers import MODELS, FALLBACK_MODEL_KEY, call_provider
+from systems.ai.functions.tools_schema import AGENT_TOOLS
+from systems.ai.providers import FALLBACK_MODEL_KEY, MODELS, call_provider
+from systems.ai.usage import current_usage_user_id
 
 MAX_STEPS = 5
 
@@ -29,13 +31,19 @@ def _format_status_for_tools(tool_names: list[str]) -> str:
             parts.append("🎨 Generating media")
         elif name == "forum_post":
             parts.append("📌 Creating forum post")
+        elif name == "mcp_utilities":
+            parts.append("🧰 Running MCP utility")
+        elif name == "mcp_media":
+            parts.append("📊 Rendering media")
+        elif name == "cloud_sandbox":
+            parts.append("☁️ Running cloud sandbox")
         else:
             parts.append(f"🛠️ Executing {name}")
 
     return "* " + ", ".join(parts) + "..."
 
 
-async def _safe_update_status(status_msg: Optional[discord.Message], text: str):
+async def _safe_update_status(status_msg: discord.Message | None, text: str):
     """Safely edits the status indicator message if available."""
     if not status_msg:
         return
@@ -90,8 +98,8 @@ async def run_agent_loop(
     chosen_key: str,
     base_messages: list,
     user_params: dict,
-    status_message: Optional[discord.Message] = None,
-    bot: Optional[discord.Client] = None,
+    status_message: discord.Message | None = None,
+    bot: discord.Client | None = None,
 ) -> dict:
     """
     Executes a loop
@@ -148,96 +156,102 @@ async def run_agent_loop(
     context = {"files": [], "bot": bot, "user_id": user_params.get("user_id")}
     final_text = ""
     terminated_normally = False
+    usage_token = current_usage_user_id.set(
+        str(user_params["user_id"]) if user_params.get("user_id") is not None else None
+    )
 
-    for step in range(MAX_STEPS):
-        try:
-            resp, used_id = await call_provider(chosen_key, payload)
-            model_used = used_id
-        except Exception as e:
-            print(f"[Agent] Provider call failed at step {step + 1}: {e}")
-            final_text = f"⚠️ Inference error encountered: {str(e)}"
-            break
+    try:
+        for step in range(MAX_STEPS):
+            try:
+                resp, used_id = await call_provider(chosen_key, payload)
+                model_used = used_id
+            except Exception as e:
+                print(f"[Agent] Provider call failed at step {step + 1}: {e}")
+                final_text = f"⚠️ Inference error encountered: {str(e)}"
+                break
 
-        choices = resp.get("choices", [])
-        if not choices:
-            final_text = "⚠️ Empty response received from provider."
-            break
+            choices = resp.get("choices", [])
+            if not choices:
+                final_text = "⚠️ Empty response received from provider."
+                break
 
-        assistant_message = choices[0].get("message", {})
-        content = assistant_message.get("content") or ""
-        tool_calls = assistant_message.get("tool_calls") or []
+            assistant_message = choices[0].get("message", {})
+            content = assistant_message.get("content") or ""
+            tool_calls = assistant_message.get("tool_calls") or []
 
-        assistant_turn = {
-            "role": "assistant",
-            "content": content if content else None,
-        }
-        if tool_calls:
-            assistant_turn["tool_calls"] = tool_calls
-        payload["messages"].append(assistant_turn)
-
-        if not tool_calls or not supports_tools:
-            final_text = content
-            terminated_normally = True
-            break
-
-        tool_names = [
-            tc.get("function", {}).get("name", "unknown")
-            for tc in tool_calls
-            if isinstance(tc, dict)
-        ]
-        status_text = _format_status_for_tools(tool_names)
-        await _safe_update_status(status_message, status_text)
-
-        for tc in tool_calls:
-            if not isinstance(tc, dict):
-                continue
-
-            call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
-            fn_info = tc.get("function", {})
-            fn_name = fn_info.get("name", "")
-            fn_args = fn_info.get("arguments", "{}")
-
-            fn_args_str = (
-                json.dumps(fn_args)
-                if isinstance(fn_args, dict)
-                else str(fn_args if fn_args is not None else "{}")
-            )
-            print(f"[Agent] Step {step + 1} invoking tool: {fn_name}({fn_args_str[:100]}...)")
-
-            if fn_name not in allowed_tool_names:
-                tool_output = f"Error: Tool '{fn_name}' is disabled or not available."
-            else:
-                tool_output, _ = await dispatch_tool_call(fn_name, fn_args, context)
-
-            payload["messages"].append(
-                {
-                    "role": "tool",
-                    "tool_call_id": call_id,
-                    "name": fn_name,
-                    "content": str(tool_output),
-                }
-            )
-
-    if not terminated_normally and supports_tools and not final_text:
-        await _safe_update_status(status_message, "* 📝 Responding")
-        final_payload = dict(payload)
-        final_payload.pop("tools", None)
-        final_payload.pop("tool_choice", None)
-        final_payload["messages"] = _flatten_tool_history(list(payload["messages"])) + [
-            {
-                "role": "user",
-                "content": "Summarize your findings so far into a final, comprehensive response for the user based on the tool outputs above.",
+            assistant_turn = {
+                "role": "assistant",
+                "content": content if content else None,
             }
-        ]
-        try:
-            resp, used_id = await call_provider(chosen_key, final_payload)
-            model_used = used_id
-            if resp.get("choices"):
-                final_text = resp["choices"][0]["message"].get("content") or ""
-            else:
-                final_text = "*(Agent reached maximum steps but received no final response)*"
-        except Exception as e:
-            final_text = f"*(Agent reached maximum steps ({MAX_STEPS}) but encountered an error finalizing response: {e})*"
+            if tool_calls:
+                assistant_turn["tool_calls"] = tool_calls
+            payload["messages"].append(assistant_turn)
+
+            if not tool_calls or not supports_tools:
+                final_text = content
+                terminated_normally = True
+                break
+
+            tool_names = [
+                tc.get("function", {}).get("name", "unknown")
+                for tc in tool_calls
+                if isinstance(tc, dict)
+            ]
+            status_text = _format_status_for_tools(tool_names)
+            await _safe_update_status(status_message, status_text)
+
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+
+                call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
+                fn_info = tc.get("function", {})
+                fn_name = fn_info.get("name", "")
+                fn_args = fn_info.get("arguments", "{}")
+
+                fn_args_str = (
+                    json.dumps(fn_args)
+                    if isinstance(fn_args, dict)
+                    else str(fn_args if fn_args is not None else "{}")
+                )
+                print(f"[Agent] Step {step + 1} invoking tool: {fn_name}({fn_args_str[:100]}...)")
+
+                if fn_name not in allowed_tool_names:
+                    tool_output = f"Error: Tool '{fn_name}' is disabled or not available."
+                else:
+                    tool_output, _ = await dispatch_tool_call(fn_name, fn_args, context)
+
+                payload["messages"].append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": fn_name,
+                        "content": str(tool_output),
+                    }
+                )
+
+        if not terminated_normally and supports_tools and not final_text:
+            await _safe_update_status(status_message, "* 📝 Responding")
+            final_payload = dict(payload)
+            final_payload.pop("tools", None)
+            final_payload.pop("tool_choice", None)
+            final_payload["messages"] = _flatten_tool_history(list(payload["messages"])) + [
+                {
+                    "role": "user",
+                    "content": "Summarize your findings so far into a final, comprehensive response for the user based on the tool outputs above.",
+                }
+            ]
+            try:
+                resp, used_id = await call_provider(chosen_key, final_payload)
+                model_used = used_id
+                if resp.get("choices"):
+                    final_text = resp["choices"][0]["message"].get("content") or ""
+                else:
+                    final_text = "*(Agent reached maximum steps but received no final response)*"
+            except Exception as e:
+                final_text = f"*(Agent reached maximum steps ({MAX_STEPS}) but encountered an error finalizing response: {e})*"
+    finally:
+        current_usage_user_id.reset(usage_token)
 
     elapsed = time.perf_counter() - start_time
     print(

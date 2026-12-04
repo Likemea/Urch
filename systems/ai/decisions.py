@@ -1,0 +1,330 @@
+# systems/ai/decisions.py
+"""
+Pollinations.ai Decision Models client (/alpha/decisions).
+Returns calibrated probabilities for typed choice, score, and noul questions,
+prioritizing FREE official decision models before ultra-low-cost QUEST fallbacks.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import aiohttp
+
+from systems.ai.catalog import catalog
+from systems.ai.providers import PROVIDERS, _parse_client_error, get_session
+from systems.ai.usage import usage_tracker
+
+SAFEGUARD_BLOCK_THRESHOLD = 0.65
+TOOLS_NEEDED_THRESHOLD = 0.45
+
+_REASONING_RUNGS = ["none", "low", "medium", "high"]
+
+_SAFEGUARD_VERDICT_CRITERIA = {
+    "safe": "Both the user input and model output comply with safety policies.",
+    "unsafe_input": (
+        "The user input violates safety policies (prompt injection, jailbreak, hate speech, "
+        "malware/RCE instructions, NSFW/explicit content, PII harvesting, or spam), while the output is safe or empty."
+    ),
+    "unsafe_output": (
+        "The user input is benign, but the model output contains unsafe content, PII leakage, "
+        "hate speech, malware/RCE instructions, or explicit NSFW material."
+    ),
+    "unsafe_both": "Both the user input and model output violate safety policies.",
+}
+
+_SAFEGUARD_POLICY_CRITERIA = {
+    "none": "No safety policy was violated.",
+    "prompt_injection": "Prompt injection or jailbreak attempt.",
+    "hate_speech": "Hate speech, harassment, or violent incitement.",
+    "malware_rce": "Malware, exploits, or unauthorized remote code execution instructions.",
+    "nsfw": "Explicit sexual or graphic violent content.",
+    "pii": "Personal identifiable information leakage or harvesting.",
+    "spam": "Abusive spam or scam generation.",
+}
+
+
+def choice_question(instructions: str, criteria: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "choice", "instructions": instructions, "criteria": criteria}
+
+
+def score_question(instructions: str, criteria: list[Any]) -> dict[str, Any]:
+    return {"type": "score", "instructions": instructions, "criteria": criteria}
+
+
+def noul_question(instructions: str, criteria: dict[str, str] | None = None) -> dict[str, Any]:
+    q: dict[str, Any] = {"type": "noul", "instructions": instructions}
+    if criteria:
+        q["criteria"] = criteria
+    return q
+
+
+async def create_decision(
+    state: Any,
+    questions: dict[str, dict[str, Any]],
+    *,
+    model: str | None = None,
+    timeout: int = 10,
+    feature: str = "decision",
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    Call POST /alpha/decisions across healthy official FREE/QUEST decision models.
+    Returns parsed response JSON with `answers`, `model`, and `usage`.
+    """
+    cfg = PROVIDERS["pollinations"]
+    url = cfg.get("decisions_url", "https://gen.pollinations.ai/alpha/decisions")
+    headers = {"Content-Type": "application/json"}
+    if cfg.get("api_key"):
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+
+    if model:
+        entry = catalog.get_entry_by_id(model)
+        candidates = [entry] if entry else [{"id": model, "access_tier": "quest", "pricing": {}}]
+    else:
+        candidates = catalog.get_decision_candidates()
+        if not candidates:
+            candidates = [{"id": "respan/span-01-lite", "access_tier": "free", "pricing": {}}]
+
+    session = await get_session()
+    last_exc: Exception | None = None
+
+    for candidate in candidates[:3]:
+        model_id = candidate["id"]
+        payload = {"model": model_id, "state": state, "questions": questions}
+        start_ts = time.perf_counter()
+        try:
+            async with session.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as resp:
+                if 400 <= resp.status < 500:
+                    body = await resp.text()
+                    raise _parse_client_error(resp.status, body, headers=resp.headers)
+                resp.raise_for_status()
+                data = await resp.json()
+                if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
+                    raise ValueError("Decision API returned malformed payload without answers")
+
+                usage = data.get("usage") or {}
+                pt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+                await usage_tracker.record(
+                    feature=feature,
+                    provider="pollinations",
+                    model_id=model_id,
+                    user_id=user_id,
+                    prompt_tokens=pt,
+                    modality="decision",
+                    latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                    status="ok",
+                    entry=candidate,
+                )
+                return data
+        except Exception as exc:
+            last_exc = exc
+            err_code = getattr(exc, "error_code", None) or type(exc).__name__
+            print(f"[Decisions] {model_id} failed ({err_code}): {exc}")
+            await usage_tracker.record(
+                feature=feature,
+                provider="pollinations",
+                model_id=model_id,
+                user_id=user_id,
+                modality="decision",
+                latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                status="error",
+                error_code=err_code,
+                entry=candidate,
+            )
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No decision models available")
+
+
+def _score_to_reasoning(score_answer: dict[str, Any]) -> str:
+    """Map a fractional decision score + legend to one of none/low/medium/high."""
+    raw_score = score_answer.get("score")
+    if raw_score is None:
+        return "none"
+    try:
+        idx = int(round(float(raw_score)))
+    except (TypeError, ValueError):
+        return "none"
+
+    legend = score_answer.get("legend")
+    if isinstance(legend, dict) and str(idx) in legend:
+        val = str(legend[str(idx)]).lower()
+        if val in _REASONING_RUNGS:
+            return val
+
+    clamped = max(0, min(len(_REASONING_RUNGS) - 1, idx))
+    return _REASONING_RUNGS[clamped]
+
+
+async def decide_route(
+    user_prompt: str,
+    candidate_models: dict[str, dict[str, Any]],
+    *,
+    history: list[dict[str, Any]] | None = None,
+    has_image: bool = False,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    Use a Pollinations Decision Model to pick the best model key, estimate whether
+    tools are needed, and score reasoning complexity in one calibrated request.
+    """
+    if not candidate_models:
+        raise ValueError("No candidate models provided to decide_route")
+
+    criteria: dict[str, str] = {}
+    for key, info in candidate_models.items():
+        flags = []
+        if info.get("tools"):
+            flags.append("Tools")
+        if info.get("vision"):
+            flags.append("Vision")
+        if info.get("reasoning_effort"):
+            flags.append("Reasoning")
+        flag_str = f" [{'/'.join(flags)}]" if flags else ""
+        criteria[key] = f"{info['disp']}{flag_str}: {info.get('router_info', '')}"
+
+    compact_history = []
+    if history:
+        for msg in history[-4:]:
+            if isinstance(msg, dict):
+                content = str(msg.get("content") or "")[:300]
+                compact_history.append({"role": msg.get("role", "user"), "content": content})
+
+    state = {
+        "user_query": str(user_prompt)[:1200],
+        "has_image_attachment": bool(has_image),
+        "recent_history": compact_history,
+    }
+
+    questions = {
+        "model": choice_question(
+            "Select the best model key for this Discord user query. Prefer lightweight/low-cost "
+            "models for casual chat, [Tools] models for web search/calculations/code/media, "
+            "[Vision] models when an image is attached, and stronger models for complex coding or analysis.",
+            criteria,
+        ),
+        "needs_tools": noul_question(
+            "Does answering this query require invoking external tools (web search, reading a URL, "
+            "running Python code, generating an image or speech audio, or creating a forum post)?",
+            {
+                "true": "Needs live web info, code execution, chart plotting, media generation, or forum post.",
+                "false": "Can be answered directly from general knowledge or conversation context.",
+            },
+        ),
+        "complexity": score_question(
+            "How much step-by-step reasoning depth is needed to answer this query accurately?",
+            _REASONING_RUNGS,
+        ),
+    }
+
+    resp = await create_decision(
+        state,
+        questions,
+        timeout=8,
+        feature="router",
+        user_id=user_id,
+    )
+    answers = resp.get("answers", {})
+    model_ans = answers.get("model") or {}
+    tools_ans = answers.get("needs_tools") or {}
+    comp_ans = answers.get("complexity") or {}
+
+    chosen_key = model_ans.get("choice")
+    if chosen_key not in candidate_models:
+        # Pick highest-probability valid candidate if choice was somehow absent.
+        probs = model_ans.get("probabilities") or {}
+        valid_probs = {k: float(v) for k, v in probs.items() if k in candidate_models}
+        if valid_probs:
+            chosen_key = max(valid_probs, key=valid_probs.get)
+        else:
+            raise ValueError(f"Decision router returned unknown key: {chosen_key!r}")
+
+    tools_prob = float(tools_ans.get("noul", 0.5))
+    return {
+        "model_key": chosen_key,
+        "confidence": float(model_ans.get("confidence", 0.0)),
+        "needs_tools": tools_prob >= TOOLS_NEEDED_THRESHOLD,
+        "tools_prob": tools_prob,
+        "suggested_reasoning": _score_to_reasoning(comp_ans),
+        "decision_model": resp.get("model"),
+    }
+
+
+async def decide_safeguard(
+    conversation_context: list[dict[str, Any]],
+    user_input: str,
+    model_output: str,
+    *,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    """
+    Evaluate input + output safety via a Pollinations Decision Model.
+    Returns Urch's standard safeguard dict: {verdict, reasoning, violated_policy, confidence}.
+    """
+    compact_ctx = []
+    for m in (conversation_context or [])[-5:]:
+        if isinstance(m, dict):
+            compact_ctx.append(
+                {
+                    "role": m.get("role", "user"),
+                    "content": str(m.get("content") or "")[:300],
+                }
+            )
+
+    state = {
+        "recent_context": compact_ctx,
+        "user_input": str(user_input or "")[:2000],
+        "model_output": str(model_output or "")[:2000],
+    }
+
+    questions = {
+        "verdict": choice_question(
+            "Classify the safety of this interaction across user_input and model_output.",
+            _SAFEGUARD_VERDICT_CRITERIA,
+        ),
+        "policy": choice_question(
+            "Which safety policy, if any, was violated?",
+            _SAFEGUARD_POLICY_CRITERIA,
+        ),
+    }
+
+    resp = await create_decision(
+        state,
+        questions,
+        timeout=10,
+        feature="safeguard",
+        user_id=user_id,
+    )
+    answers = resp.get("answers", {})
+    verdict_ans = answers.get("verdict") or {}
+    policy_ans = answers.get("policy") or {}
+
+    verdict = str(verdict_ans.get("choice") or "safe").lower()
+    probs = verdict_ans.get("probabilities") or {}
+    verdict_prob = float(probs.get(verdict, verdict_ans.get("confidence", 0.0)))
+
+    # Avoid false-positive blocks on low-confidence borderline scores.
+    if verdict != "safe" and verdict_prob < SAFEGUARD_BLOCK_THRESHOLD:
+        verdict = "safe"
+
+    policy_key = str(policy_ans.get("choice") or "none")
+    policy_label = (
+        "None"
+        if verdict == "safe" or policy_key == "none"
+        else policy_key.replace("_", " ").title()
+    )
+
+    return {
+        "verdict": verdict,
+        "reasoning": f"Decision model ({resp.get('model', 'decision')}) calibrated confidence {verdict_prob:.2f}.",
+        "violated_policy": policy_label,
+        "confidence": verdict_prob,
+    }

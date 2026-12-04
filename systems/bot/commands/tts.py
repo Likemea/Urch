@@ -1,9 +1,10 @@
-# Urch/commands/tts.py
+# systems/bot/commands/tts.py
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from systems.ai.functions.audio_gen import generate_audio, DEFAULT_VOICE, DEFAULT_MODEL
+from systems.ai.catalog import catalog, is_model_healthy
+from systems.ai.functions.audio_gen import DEFAULT_MODEL, DEFAULT_VOICE, generate_audio
 from systems.bot.safeguard import check_safeguard
 
 VOICES = [
@@ -14,6 +15,23 @@ VOICES = [
     ("Onyx (Male, deep & authoritative)", "onyx"),
     ("Shimmer (Female, expressive)", "shimmer"),
 ]
+
+
+async def _tts_model_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    query = (current or "").lower()
+    choices: list[app_commands.Choice[str]] = []
+    for model_id, info in catalog.get_tts_models().items():
+        if not is_model_healthy(info):
+            continue
+        disp = info.get("disp", model_id)
+        if query and query not in model_id.lower() and query not in disp.lower():
+            continue
+        choices.append(app_commands.Choice(name=f"{disp} ({model_id})"[:100], value=model_id))
+        if len(choices) >= 25:
+            break
+    return choices
 
 
 class TTSCommand(commands.Cog):
@@ -28,18 +46,22 @@ class TTSCommand(commands.Cog):
         text="The text message to turn into speech",
         voice="The voice to use for speech",
         speed="Speaker speed (0.25 to 4.0, default 1.0)",
+        model="TTS model to use",
     )
     @app_commands.choices(voice=[app_commands.Choice(name=name, value=val) for name, val in VOICES])
+    @app_commands.autocomplete(model=_tts_model_autocomplete)
     async def tts(
         self,
         interaction: discord.Interaction,
         text: str,
         voice: str = DEFAULT_VOICE,
         speed: app_commands.Range[float, 0.25, 4.0] = 1.0,
+        model: str = DEFAULT_MODEL,
     ):
+        user_id = str(interaction.user.id)
         rl = getattr(self.bot, "rate_limiter", None)
         if rl:
-            allowed, wait_time, reason = rl.check(str(interaction.user.id), tier="light")
+            allowed, wait_time, reason = rl.check(user_id, tier="light")
             if not allowed:
                 msg = (
                     reason
@@ -76,23 +98,26 @@ class TTSCommand(commands.Cog):
             print(f"[tts] Safeguard check error: {e}")
 
         try:
+            resolved = catalog.resolve_tts_entry(model)
             file = await generate_audio(
                 input_text=clean_text,
                 voice=voice,
                 speed=speed,
-                model=DEFAULT_MODEL,
+                model=resolved["id"],
+                user_id=user_id,
+                feature="tts",
             )
 
             if file:
                 preview = clean_text if len(clean_text) <= 100 else f"{clean_text[:97]}..."
                 embed = discord.Embed(
-                    title="🎙️ Output",
+                    title="🎙️ Speech",
                     description=f"**Text:** {preview}",
                     color=discord.Color.teal(),
                 )
                 embed.add_field(name="Voice", value=voice, inline=True)
                 embed.add_field(name="Speed", value=f"{speed}x", inline=True)
-                embed.add_field(name="Model", value=DEFAULT_MODEL, inline=True)
+                embed.add_field(name="Model", value=resolved["disp"], inline=True)
 
                 await interaction.followup.send(embed=embed, file=file)
             else:

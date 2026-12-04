@@ -33,11 +33,16 @@ from systems.game.utils import (
     log_biome_event,
 )
 from systems.game.biomes import check_and_advance_biome
+from systems.ai.catalog import catalog, is_model_healthy
+from systems.ai.cloud_sandbox import cloud_sandbox_manager
+from systems.ai.decisions import decide_route
 from systems.ai.providers import (
+    FALLBACK_MODEL_KEY,
     MODELS,
     call_model_direct,
     call_provider_stream,
     close_session,
+    refresh_catalog,
 )
 from systems.ai.agent import run_agent_loop
 
@@ -52,13 +57,20 @@ class UrchBot(commands.Bot):
         # Runs exactly once after login (unlike on_ready, which fires on every reconnect).
         await initialize_database()
         await load_extensions()
+        catalog_refresh_loop.start()
         autoroll_heartbeat.start()
         db_backup_loop.start()
 
     async def close(self):
         print("Shutting down bot and cleaning up resources...")
-        for loop in (autoroll_heartbeat, db_backup_loop):
+        for loop in (catalog_refresh_loop, autoroll_heartbeat, db_backup_loop):
             loop.cancel()
+        try:
+            paused = await cloud_sandbox_manager.pause_all_active()
+            if paused:
+                print(f"✅ Paused {paused} active cloud sandbox(es).")
+        except Exception as e:
+            print(f"Error pausing active cloud sandboxes: {e}")
         try:
             await close_session()
             print("✅ HTTP session closed.")
@@ -173,27 +185,63 @@ Available Models:
 _ROUTER_CAPS = {"reasoning_effort": True, "tools": False, "response_format": False}
 
 
-async def choose_model(user_prompt, history=None, user_params=None, image_url=None):
-    """Returns the MODELS entry (dict) for the chosen model."""
+async def _route_with_hints(user_prompt, history=None, user_params=None, image_url=None):
+    """Return (chosen_model_dict, routing_hints) using Decision Models with Groq fallback."""
     if user_params:
         preferred = user_params.get("model", "Auto")
-        if preferred != "Auto" and preferred in MODELS:
-            if not image_url or MODELS[preferred].get("vision"):
-                print(f"User preferred model: {preferred}")
-                return MODELS[preferred]
-            print(
-                f"User preferred model '{preferred}' does not support vision; routing to vision model."
-            )
+        if preferred != "Auto":
+            resolved = catalog.resolve_text_key(preferred)
+            if resolved and resolved in MODELS:
+                entry = MODELS[resolved]
+                if (not image_url or entry.get("vision")) and is_model_healthy(entry):
+                    print(f"User preferred model: {resolved}")
+                    return entry, {}
+                if image_url and not entry.get("vision"):
+                    print(
+                        f"User preferred model '{preferred}' does not support vision; routing to vision model."
+                    )
 
-    routable_entries = []
+    candidates: dict = {}
     for key, info in MODELS.items():
-        if info.get("routable"):
-            if image_url and not info.get("vision"):
-                continue
-            desc = info.get("router_info", "No description available.")
-            tools_flag = " [Tools]" if info.get("tools") else ""
-            vision_flag = " [Vision]" if info.get("vision") else ""
-            routable_entries.append(f"- {key}: {info['disp']}{tools_flag}{vision_flag} | {desc}")
+        if not info.get("routable"):
+            continue
+        if image_url and not info.get("vision"):
+            continue
+        if not is_model_healthy(info):
+            continue
+        candidates[key] = info
+
+    if not candidates:
+        fallback_keys = catalog.get_fallback_chain(require_vision=bool(image_url))
+        fb = MODELS.get(fallback_keys[0]) if fallback_keys else MODELS[FALLBACK_MODEL_KEY]
+        return fb, {}
+
+    # Stage 1: FREE Pollinations Decision Model (/alpha/decisions)
+    try:
+        dec = await decide_route(
+            user_prompt,
+            candidates,
+            history=history,
+            has_image=bool(image_url),
+            user_id=user_params.get("user_id") if isinstance(user_params, dict) else None,
+        )
+        chosen = candidates.get(dec["model_key"])
+        if chosen and (not image_url or chosen.get("vision")):
+            return chosen, {
+                "needs_tools": dec.get("needs_tools", True),
+                "suggested_reasoning": dec.get("suggested_reasoning"),
+                "confidence": dec.get("confidence"),
+            }
+    except Exception as e:
+        print(f"[Router] Decision model failed ({e}); falling back to Groq router...")
+
+    # Stage 2: Legacy Groq LLM router fallback
+    routable_entries = []
+    for key, info in candidates.items():
+        desc = info.get("router_info", "No description available.")
+        tools_flag = " [Tools]" if info.get("tools") else ""
+        vision_flag = " [Vision]" if info.get("vision") else ""
+        routable_entries.append(f"- {key}: {info['disp']}{tools_flag}{vision_flag} | {desc}")
 
     model_list_str = "\n".join(routable_entries)
     full_router_prompt = ROUTER_BASE_PROMPT.format(model_list=model_list_str)
@@ -211,18 +259,39 @@ async def choose_model(user_prompt, history=None, user_params=None, image_url=No
         "reasoning_effort": "none",
         "max_completion_tokens": 64,
     }
+    default_key = (
+        "gemini-3.5-flash-lite" if "gemini-3.5-flash-lite" in MODELS else FALLBACK_MODEL_KEY
+    )
     try:
         resp = await call_model_direct(
-            "groq", "qwen/qwen3.8-27b", payload, caps=_ROUTER_CAPS, timeout=10
+            "groq",
+            "qwen/qwen3.8-27b",
+            payload,
+            caps=_ROUTER_CAPS,
+            timeout=10,
+            feature="router",
         )
         choice = resp["choices"][0]["message"]["content"].strip()
-        chosen = MODELS.get(choice, MODELS["gemini-3.5-flash-lite"])
+        resolved_choice = catalog.resolve_text_key(choice)
+        chosen = (
+            MODELS.get(resolved_choice, MODELS[default_key])
+            if resolved_choice
+            else MODELS[default_key]
+        )
         if image_url and not chosen.get("vision"):
-            return MODELS["gemini-3.5-flash-lite"]
-        return chosen
+            return MODELS[default_key], {}
+        return chosen, {}
     except Exception as e:
         print(f"Router error: {e}")
-        return MODELS["gemini-3.5-flash-lite"]
+        return MODELS[default_key], {}
+
+
+async def choose_model(user_prompt, history=None, user_params=None, image_url=None):
+    """Returns the MODELS entry (dict) for the chosen model."""
+    chosen, _ = await _route_with_hints(
+        user_prompt, history=history, user_params=user_params, image_url=image_url
+    )
+    return chosen
 
 
 async def generate_response(
@@ -261,13 +330,15 @@ async def generate_response(
     # 2 turns of chat for routing
     recent_history = conversation_history[-5:-1] if len(conversation_history) > 1 else []
 
-    chosen_model = await choose_model(
+    routing_params = dict(user_params)
+    routing_params["user_id"] = str(user_id)
+    chosen_model, routing_hints = await _route_with_hints(
         prompt if not image_url else f"{prompt} [User attached an image]",
         history=recent_history,
-        user_params=user_params,
+        user_params=routing_params,
         image_url=image_url,
     )
-    chosen_key = next((k for k, v in MODELS.items() if v is chosen_model), "gemini-3.5-flash-lite")
+    chosen_key = next((k for k, v in MODELS.items() if v is chosen_model), FALLBACK_MODEL_KEY)
     print(
         f"Picked model: {chosen_model['id']} (key={chosen_key}, provider={chosen_model['provider']})"
     )
@@ -341,6 +412,16 @@ async def generate_response(
 
     user_params_copy = dict(user_params)
     user_params_copy["user_id"] = str(user_id)
+    if (
+        user_params_copy.get("tooling", "Auto") == "Auto"
+        and routing_hints.get("needs_tools") is False
+    ):
+        # Skip tool schemas when the decision router is confident no external tools are needed.
+        user_params_copy["tooling"] = "False"
+    if str(user_params_copy.get("reasoning", "none")).lower() == "auto" and routing_hints.get(
+        "suggested_reasoning"
+    ):
+        user_params_copy["reasoning"] = routing_hints["suggested_reasoning"]
     return await run_agent_loop(
         chosen_key, messages, user_params_copy, status_message=status_message, bot=bot
     )
@@ -494,6 +575,24 @@ async def handle_streaming_response(
 # SAFEGUARD
 # ───────────────────────────────
 from systems.bot.safeguard import check_safeguard, _SAFEGUARD_CAPS
+
+
+# ───────────────────────────────
+# LIVE POLLINATIONS CATALOG SYNC
+# ───────────────────────────────
+@tasks.loop(minutes=10)
+async def catalog_refresh_loop():
+    try:
+        ok = await refresh_catalog()
+        if ok:
+            summary = catalog.get_health_summary()
+            print(
+                f"[Catalog] Synced live Pollinations models: "
+                f"{summary['text_pollinations']} text, {summary['image']} image, "
+                f"{summary['audio']} audio, {summary['decision']} decision."
+            )
+    except Exception as e:
+        print(f"[Catalog] Refresh loop error: {e}")
 
 
 # ───────────────────────────────

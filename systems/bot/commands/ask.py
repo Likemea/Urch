@@ -1,25 +1,13 @@
-# Urch/commands/ask.py
-import os
-import asyncio
-import json
-
+# systems/bot/commands/ask.py
 import discord
-import aiohttp
 from discord import app_commands
 from discord.ext import commands
-from systems.core import config
-from systems.ai.providers import get_session
 
-POLLINATIONS_API_KEY = config.POLLINATIONS_API_KEY
-POLLINATIONS_API_URL = "https://gen.pollinations.ai/v1/chat/completions"
-HEADERS_POLLINATIONS = {
-    "Authorization": f"Bearer {POLLINATIONS_API_KEY}",
-    "Content-Type": "application/json",
-}
+from systems.ai.providers import FALLBACK_MODEL_KEY, MODELS, call_provider
+from systems.bot.safeguard import check_safeguard
 
 
 async def generate_response(prompt, user_id):
-
     messages = [
         {
             "role": "system",
@@ -29,30 +17,23 @@ async def generate_response(prompt, user_id):
     ]
 
     payload = {
-        "model": "community/ZapGaming/llama3.1-8b-xturbo",
         "messages": messages,
         "temperature": 1,
         "max_completion_tokens": 1024,
     }
 
     try:
-        session = await get_session()
-        async with session.post(
-            POLLINATIONS_API_URL,
-            headers=HEADERS_POLLINATIONS,
-            json=payload,
-            timeout=aiohttp.ClientTimeout(total=20),
-        ) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
-            response = data["choices"][0]["message"]["content"].strip()
-            print(response)
-            return response
+        data, _ = await call_provider(
+            FALLBACK_MODEL_KEY,
+            payload,
+            feature="ask",
+            user_id=str(user_id) if user_id is not None else None,
+        )
+        response = data["choices"][0]["message"]["content"].strip()
+        print(response)
+        return response
     except Exception as e:
         return f"⚠️ Unexpected error: {str(e)}"
-
-
-from systems.bot.safeguard import check_safeguard
 
 
 class AskCommand(commands.Cog):
@@ -65,9 +46,8 @@ class AskCommand(commands.Cog):
         user_id = str(interaction.user.id)
         rl = getattr(self.bot, "rate_limiter", None)
         if rl:
-            allowed, wait_time, reason = rl.check(
-                user_id, model_id="community/ZapGaming/llama3.1-8b-xturbo"
-            )
+            ask_model_id = MODELS[FALLBACK_MODEL_KEY]["id"]
+            allowed, wait_time, reason = rl.check(user_id, model_id=ask_model_id)
             if not allowed:
                 msg = (
                     reason

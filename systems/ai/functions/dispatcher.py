@@ -5,17 +5,20 @@ Manages argument parsing, execution safety, and delivery queue attachments.
 """
 
 import json
-from typing import Any, Tuple
-from systems.ai.functions.web_search import web_search
-from systems.ai.functions.web_fetch import fetch_webpage
-from systems.ai.functions.code_interpreter import run_sandboxed_python
-from systems.ai.functions.image_gen import generate_image
+from typing import Any
+
+from systems.ai.cloud_sandbox import cloud_sandbox_manager
 from systems.ai.functions.audio_gen import generate_audio
+from systems.ai.functions.code_interpreter import run_sandboxed_python
 from systems.ai.functions.forum_post import create_forum_post
+from systems.ai.functions.image_gen import generate_image
+from systems.ai.functions.web_fetch import fetch_webpage
+from systems.ai.functions.web_search import web_search
+from systems.ai.mcp_client import MCP_SERVERS, mcp_client
 from systems.bot.safeguard import check_safeguard
 
 
-async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict) -> Tuple[str, Any]:
+async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict) -> tuple[str, Any]:
     """
     Parses arguments, routes to appropriate function, and returns (result_text, optional_file_object).
     Context dict holds shared state (e.g., 'files' list for Discord attachments, 'bot' reference).
@@ -89,7 +92,12 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 model = args.get("model", "openai/tts-1")
 
                 discord_file = await generate_audio(
-                    input_text=input_text, voice=voice, speed=speed, model=model
+                    input_text=input_text,
+                    voice=voice,
+                    speed=speed,
+                    model=model,
+                    user_id=context.get("user_id"),
+                    feature="agent_audio",
                 )
                 if discord_file:
                     context.setdefault("files", []).append(discord_file)
@@ -123,8 +131,13 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 except Exception as e:
                     print(f"[Dispatcher] Image safeguard evaluation error: {e}")
 
-                model = args.get("model", "dreamshaper")
-                discord_file = await generate_image(prompt=prompt, model=model)
+                model = args.get("model", "zimage")
+                discord_file = await generate_image(
+                    prompt=prompt,
+                    model=model,
+                    user_id=context.get("user_id"),
+                    feature="agent_image",
+                )
                 if discord_file:
                     context.setdefault("files", []).append(discord_file)
                     output_text = (
@@ -162,6 +175,104 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 bot=bot, title=title, description=description, tag=tag, user_id=user_id
             )
             return result_str, thread
+
+        elif tool_name in ("mcp_utilities", "mcp_media"):
+            expected_group = "utilities" if tool_name == "mcp_utilities" else "media"
+            server = str(args.get("server") or "").strip().lower()
+            action = str(args.get("action") or "call").strip().lower()
+            target_tool = args.get("tool")
+            tool_args = args.get("arguments")
+            if isinstance(tool_args, str):
+                try:
+                    tool_args = json.loads(tool_args)
+                except Exception:
+                    tool_args = {}
+            if tool_args is not None and not isinstance(tool_args, dict):
+                return "Error: 'arguments' must be a JSON object.", None
+
+            srv_cfg = MCP_SERVERS.get(server)
+            if not srv_cfg or srv_cfg.get("group") != expected_group:
+                valid = [k for k, v in MCP_SERVERS.items() if v.get("group") == expected_group]
+                return (
+                    f"Error: Server '{server}' is not valid for {tool_name}. Valid: {', '.join(valid)}.",
+                    None,
+                )
+
+            if action == "list":
+                desc = await mcp_client.describe_server(
+                    server, str(target_tool) if target_tool else None
+                )
+                return desc, None
+
+            if not target_tool:
+                desc = await mcp_client.describe_server(server)
+                return f"Error: 'tool' name is required for action='call'.\n\n{desc}", None
+
+            if tool_name == "mcp_media":
+                bot = context.get("bot")
+                safeguard_func = (
+                    getattr(bot, "check_safeguard", check_safeguard) if bot else check_safeguard
+                )
+                try:
+                    preview = json.dumps(tool_args or {})[:1500]
+                    sg = await safeguard_func([], f"{server}/{target_tool}: {preview}", "")
+                    verdict = str(sg.get("verdict", "safe")).lower()
+                    if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
+                        reason = sg.get("reasoning", "Content flagged as unsafe.")
+                        policy = sg.get("violated_policy", "Unspecified policy.")
+                        return (
+                            f"Error: Media MCP blocked by safeguard policy ({policy}): {reason}",
+                            None,
+                        )
+                except Exception as e:
+                    print(f"[Dispatcher] MCP media safeguard evaluation error: {e}")
+
+            output_text, generated_files = await mcp_client.call_tool(
+                server,
+                str(target_tool),
+                tool_args or {},
+                user_id=context.get("user_id"),
+                feature=f"mcp_{server}",
+                attach_media=(tool_name == "mcp_media"),
+            )
+            if generated_files:
+                context.setdefault("files", []).extend(generated_files)
+            return output_text, generated_files or None
+
+        elif tool_name == "cloud_sandbox":
+            command = str(args.get("command") or "")
+            template = str(args.get("template") or "pollinations")
+            timeout = args.get("timeout", 30)
+            files_map = args.get("files")
+
+            bot = context.get("bot")
+            safeguard_func = (
+                getattr(bot, "check_safeguard", check_safeguard) if bot else check_safeguard
+            )
+            try:
+                eval_text = command
+                if isinstance(files_map, dict) and files_map:
+                    eval_text += "\n" + json.dumps(files_map)[:1000]
+                sg = await safeguard_func([], eval_text, "")
+                verdict = str(sg.get("verdict", "safe")).lower()
+                if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
+                    reason = sg.get("reasoning", "Command flagged as unsafe.")
+                    policy = sg.get("violated_policy", "Unspecified policy.")
+                    return (
+                        f"Error: Cloud sandbox blocked by safeguard policy ({policy}): {reason}",
+                        None,
+                    )
+            except Exception as e:
+                print(f"[Dispatcher] Cloud sandbox safeguard evaluation error: {e}")
+
+            output_text = await cloud_sandbox_manager.run(
+                command,
+                template=template,
+                timeout=timeout,
+                files=files_map if isinstance(files_map, dict) else None,
+                user_id=context.get("user_id"),
+            )
+            return output_text, None
 
         else:
             return f"Error: Unknown tool '{tool_name}'.", None

@@ -4,7 +4,8 @@ Tests for LLM model registries, image model registries, payload sanitization,
 and vision routing.
 """
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
 from systems.ai.providers import (
@@ -12,6 +13,8 @@ from systems.ai.providers import (
     IMAGE_MODELS,
     MODELS,
     PROVIDERS,
+    ProviderClientError,
+    call_provider,
     sanitize_payload,
 )
 
@@ -104,8 +107,11 @@ async def test_vision_payload_sanitization_and_routing():
     sanitized_vision = sanitize_payload(multimodal_payload, vision_caps)
     assert isinstance(sanitized_vision["messages"][0]["content"], list)
 
-    with patch("main.call_model_direct") as mock_direct:
-        user_params = {"model": "gpt-4o"}
+    with (
+        patch("main.decide_route", AsyncMock(side_effect=RuntimeError("offline"))),
+        patch("main.call_model_direct", AsyncMock()) as mock_direct,
+    ):
+        user_params = {"model": "nemotron-3.5-lightning"}
         mock_direct.return_value = {"choices": [{"message": {"content": "gemini-3.5-flash-lite"}}]}
 
         chosen = await main_mod.choose_model(
@@ -117,3 +123,54 @@ async def test_vision_payload_sanitization_and_routing():
         payload = call_args[2]
         system_content = payload["messages"][0]["content"]
         assert "[Vision]" in system_content
+
+
+def test_sanitize_payload_respects_supported_parameters():
+    """Strip temperature/top_p when a live Pollinations model does not advertise them."""
+    caps = {
+        "id": "openai/gpt-5.4-nano",
+        "vision": True,
+        "tools": True,
+        "reasoning_effort": True,
+        "response_format": True,
+        "supported_parameters": ["max_completion_tokens", "stream", "tools", "reasoning_effort"],
+    }
+    cleaned = sanitize_payload(
+        {
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "max_completion_tokens": 500,
+            "reasoning_effort": "low",
+        },
+        caps,
+    )
+    assert "temperature" not in cleaned
+    assert "top_p" not in cleaned
+    assert cleaned["max_completion_tokens"] == 500
+    assert cleaned["reasoning_effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_call_provider_fails_over_immediately_on_402():
+    """402 budget errors should skip stripped retry and fail over directly to fallback."""
+    calls = []
+
+    async def fake_post(provider_key, payload, timeout=20, extra_headers=None, url_override=None):
+        calls.append(payload["model"])
+        if len(calls) == 1:
+            raise ProviderClientError(402, "budget exceeded", error_code="KEY_BUDGET_EXCEEDED")
+        return {
+            "choices": [{"message": {"content": "recovered"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }
+
+    with patch("systems.ai.providers._post", new=fake_post):
+        resp, used_id = await call_provider(
+            "gpt-5.4-mini", {"messages": [{"role": "user", "content": "hi"}]}
+        )
+
+    assert resp["choices"][0]["message"]["content"] == "recovered"
+    assert len(calls) == 2
+    assert calls[0] != calls[1]
+    assert used_id == calls[1]

@@ -1,11 +1,36 @@
-# Urch/commands/txt2img.py
+# systems/bot/commands/txt2img.py
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from systems.ai.catalog import DEFAULT_IMAGE_MODEL, catalog, is_model_healthy
 from systems.ai.functions.image_gen import generate_image
 from systems.ai.providers import IMAGE_MODELS
 from systems.bot.safeguard import check_safeguard
+
+
+async def _image_model_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    query = (current or "").lower()
+    choices: list[app_commands.Choice[str]] = []
+    for key, info in IMAGE_MODELS.items():
+        if not is_model_healthy(info):
+            continue
+        disp = info.get("disp", key)
+        canonical = info.get("id", key)
+        if (
+            query
+            and query not in key.lower()
+            and query not in disp.lower()
+            and query not in canonical.lower()
+        ):
+            continue
+        label = f"{disp} ({key})"
+        choices.append(app_commands.Choice(name=label[:100], value=key))
+        if len(choices) >= 25:
+            break
+    return choices
 
 
 class Txt2ImgCommand(commands.Cog):
@@ -20,34 +45,22 @@ class Txt2ImgCommand(commands.Cog):
         height="Height of the image",
         seed="Seed for reproducible results (-1 for random)",
         enhance="Urch prompt enhancement",
-        quality="Image quality (low/medium/high) - gpt-image only",
     )
-    @app_commands.choices(
-        model=[
-            app_commands.Choice(name=info["disp"], value=mid) for mid, info in IMAGE_MODELS.items()
-        ]
-    )
-    @app_commands.choices(
-        quality=[
-            app_commands.Choice(name="Low", value="low"),
-            app_commands.Choice(name="Medium", value="medium"),
-            app_commands.Choice(name="High", value="high"),
-        ]
-    )
+    @app_commands.autocomplete(model=_image_model_autocomplete)
     async def txt2img(
         self,
         interaction: discord.Interaction,
         prompt: str,
-        model: str = "dreamshaper",
+        model: str = DEFAULT_IMAGE_MODEL,
         width: app_commands.Range[int, 128, 1024] = 512,
         height: app_commands.Range[int, 128, 1024] = 512,
         seed: int = -1,
         enhance: bool = False,
-        quality: str = "low",
     ):
+        user_id = str(interaction.user.id)
         rl = getattr(self.bot, "rate_limiter", None)
         if rl:
-            allowed, wait_time, reason = rl.check(str(interaction.user.id), tier="medium")
+            allowed, wait_time, reason = rl.check(user_id, tier="medium")
             if not allowed:
                 msg = (
                     reason
@@ -77,24 +90,26 @@ class Txt2ImgCommand(commands.Cog):
             print(f"[txt2img] Safeguard check error: {e}")
 
         try:
-            gen_kwargs = {"seed": seed, "enhance": enhance}
-            if model == "gpt-image-2":
-                gen_kwargs["quality"] = quality
-
+            resolved = catalog.resolve_image_entry(model)
             file = await generate_image(
-                prompt=prompt, model=model, width=width, height=height, **gen_kwargs
+                prompt=prompt,
+                model=resolved["id"],
+                width=width,
+                height=height,
+                seed=seed,
+                enhance=enhance,
+                user_id=user_id,
+                feature="txt2img",
             )
 
             if file:
                 embed = discord.Embed(title="🎨 Image Result", color=discord.Color.purple())
                 embed.add_field(name="Prompt", value=f"**{prompt}**", inline=False)
-                embed.add_field(name="Model", value=f"**{model}**", inline=False)
+                embed.add_field(name="Model", value=f"**{resolved['disp']}**", inline=False)
 
                 footer_parts = [f"{width}x{height}", f"seed: {seed}"]
                 if enhance:
                     footer_parts.append("enhanced")
-                if model == "gpt-image-2":
-                    footer_parts.append(f"quality: {quality}")
 
                 embed.set_footer(text=" | ".join(footer_parts))
                 embed.set_image(url=f"attachment://{file.filename}")

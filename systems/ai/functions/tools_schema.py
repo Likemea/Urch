@@ -84,7 +84,7 @@ AGENT_TOOLS = [
                     },
                     "model": {
                         "type": "string",
-                        "description": "Model to use for image generation (e.g. 'dreamshaper', 'flux') or text-to-speech (defaults to 'openai/tts-1').",
+                        "description": "Model to use for image generation (e.g. 'zimage', 'flux', 'klein') or text-to-speech (defaults to 'openai/tts-1').",
                     },
                     "voice": {
                         "type": "string",
@@ -124,6 +124,119 @@ AGENT_TOOLS = [
                     },
                 },
                 "required": ["title", "description"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_utilities",
+            "description": (
+                "Call Pollinations free hosted MCP utility servers. "
+                "Servers: 'calculators' (time/cron/currency/units/hashes/QR/math), "
+                "'research' (Wikipedia/Wiktionary/RFCs/arXiv/PubMed/Crossref/WorldBank), "
+                "'packages' (npm/PyPI/Crates/Go/OSV CVEs/EOL/HuggingFace), "
+                "'news' (HackerNews/Lobsters/RSS/Wayback/earthquakes/weather), "
+                "'network' (DNS/HTTP probe/CIDR/WHOIS). "
+                "Use action='list' to inspect a server's exact tool names/schemas, or action='call' with tool and arguments."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {
+                        "type": "string",
+                        "enum": ["calculators", "research", "packages", "news", "network"],
+                        "description": "Target utility MCP server.",
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "call"],
+                        "description": "'list' to view tool schemas, or 'call' to invoke a tool.",
+                        "default": "call",
+                    },
+                    "tool": {
+                        "type": "string",
+                        "description": "Tool name to invoke (or inspect when action='list').",
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "JSON arguments object for the target MCP tool.",
+                    },
+                },
+                "required": ["server", "action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_media",
+            "description": (
+                "Render charts/diagrams/tables or process audio/video via Pollinations hosted MCPs. "
+                "Server 'visuals' tools: renderChart(spec=Vega-Lite JSON), renderDiagram(source=Mermaid), renderTable(title, headers, rows). "
+                "Server 'ffmpeg' tools: probeMedia(source), runFfmpeg(sources, args, outputExtension). "
+                "Output PNG/media files are automatically attached in Discord."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {
+                        "type": "string",
+                        "enum": ["visuals", "ffmpeg"],
+                        "description": "Target media MCP server ('visuals' or 'ffmpeg').",
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "call"],
+                        "description": "'list' to view exact schemas, or 'call' to run a tool.",
+                        "default": "call",
+                    },
+                    "tool": {
+                        "type": "string",
+                        "description": "Tool name (e.g. 'renderChart', 'renderDiagram', 'renderTable', 'probeMedia', 'runFfmpeg').",
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "JSON arguments object for the media MCP tool.",
+                    },
+                },
+                "required": ["server", "action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cloud_sandbox",
+            "description": (
+                "Run shell commands or scripts in a guarded Pollinations Linux cloud sandbox "
+                "(auto-paused immediately after execution; hard 30s timeout). "
+                "Use when tasks need bash, non-Python languages, or compute beyond local offline Python."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to execute inside the Linux sandbox.",
+                    },
+                    "template": {
+                        "type": "string",
+                        "enum": ["pollinations", "pollinations-large"],
+                        "description": "Sandbox size: 'pollinations' (2 vCPU/2 GB, default) or 'pollinations-large' (4 vCPU/8 GB).",
+                        "default": "pollinations",
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "description": "Execution timeout in seconds (1 to 30, default 30).",
+                        "default": 30,
+                    },
+                    "files": {
+                        "type": "object",
+                        "description": "Optional map of file paths (under /home/user or /tmp) to UTF-8 text contents to write before running.",
+                    },
+                },
+                "required": ["command"],
             },
         },
     },

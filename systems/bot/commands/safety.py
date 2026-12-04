@@ -1,8 +1,15 @@
-import time
-import discord
 import asyncio
+import time
+
+import discord
 from discord import app_commands
 from discord.ext import commands
+
+from systems.ai.catalog import catalog
+from systems.ai.cloud_sandbox import cloud_sandbox_manager
+from systems.ai.mcp_client import MCP_SERVERS, mcp_client
+from systems.ai.providers import get_session, refresh_catalog
+from systems.ai.usage import fetch_pollinations_account_status, usage_tracker
 from systems.core.database import db
 
 OWNER_ID = 477168479812845568
@@ -106,6 +113,13 @@ class SafetyDashboard(discord.ui.View):
         view = UserManagerPanel(self.bot, self)
         embed = await view.build_embed()
         await interaction.response.edit_message(embed=embed, view=view)
+
+    @discord.ui.button(label="Pollinations", style=discord.ButtonStyle.primary, emoji="🌸", row=0)
+    async def pollinations_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        view = PollinationsPanel(self.bot, self)
+        embed = await view.build_embed()
+        await interaction.edit_original_response(embed=embed, view=view)
 
     @discord.ui.button(label="Kill Switch", style=discord.ButtonStyle.danger, emoji="⛔", row=1)
     async def kill_switch_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -776,6 +790,282 @@ class GlobalResetConfirmView(discord.ui.View):
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         embed = await self.panel.build_embed()
         await interaction.response.edit_message(embed=embed, view=self.panel)
+
+
+# ───────────────────────────────
+# POLLINATIONS & USAGE PANEL
+# ───────────────────────────────
+
+
+class PollinationsPanel(discord.ui.View):
+    def __init__(self, bot, parent, window_hours: int = 24):
+        super().__init__(timeout=600)
+        self.bot = bot
+        self.parent = parent
+        self.window_hours = window_hours
+
+    async def build_embed(self, note: str = "") -> discord.Embed:
+        session = await get_session()
+        acct = await fetch_pollinations_account_status(session=session)
+        summary = await usage_tracker.get_summary(hours=self.window_hours)
+        cat = catalog.get_health_summary()
+        hc = cat["health_counts"]
+
+        if acct.get("ok"):
+            quest_bal = acct.get("quest_balance")
+            paid_bal = acct.get("paid_balance")
+            key_bal = acct.get("balance")
+            bal_lines = []
+            if quest_bal is not None:
+                bal_lines.append(f"Quest: `${float(quest_bal):.4f}`")
+            if paid_bal is not None:
+                bal_lines.append(f"Paid: `${float(paid_bal):.4f}`")
+            if key_bal is not None:
+                bal_lines.append(f"Key Rem: `${float(key_bal):.4f}`")
+            acct_str = " | ".join(bal_lines) or "Connected"
+            if acct.get("quest_restricted"):
+                acct_str += "\n⚠️ Quest pollen restricted"
+        else:
+            acct_str = f"Unavailable ({acct.get('error', 'unknown')})"
+
+        sync_age = f"<t:{int(cat['last_sync_ts'])}:R>" if cat["last_sync_ts"] > 0 else "Seed only"
+        cat_str = (
+            f"Text: `{cat['text_pollinations']}` • Image: `{cat['image']}` • "
+            f"Audio: `{cat['audio']}` • Decision: `{cat['decision']}`\n"
+            f"Health: 🟢 `{hc['healthy']}` 🟡 `{hc['degraded']}` 🔴 `{hc['down']}` ⚪ `{hc['unknown']}`\n"
+            f"Last Sync: {sync_age}"
+        )
+
+        usage_str = (
+            f"Requests: `{summary['total_requests']}` "
+            f"(Free `{summary['free_requests']}` / Quest `{summary['quest_requests']}` / Ext `{summary['external_requests']}`)\n"
+            f"Est. Quest Spend: `${summary['estimated_cost_usd']:.5f}`\n"
+            f"Tokens: `{summary['prompt_tokens']:,}` in / `{summary['completion_tokens']:,}` out\n"
+            f"Burst RPM: `{summary['current_rpm']}` now / `{summary['peak_rpm']}` peak\n"
+            f"Avg Latency: `{summary['avg_latency_ms']}ms` • "
+            f"Fallbacks: `{summary['fallback_requests']}` • Errors: `{summary['error_requests']}`"
+        )
+
+        top_models = summary.get("top_models") or []
+        models_str = (
+            "\n".join(
+                f"• `{m['model_id']}`: `{m['requests']}` req (`${m['cost']:.5f}`)"
+                for m in top_models[:5]
+            )
+            if top_models
+            else "No recorded traffic in window."
+        )
+
+        top_features = summary.get("top_features") or []
+        features_str = (
+            "\n".join(
+                f"• `{f['feature']}`: `{f['requests']}` req (`${f['cost']:.5f}`)"
+                for f in top_features[:5]
+            )
+            if top_features
+            else "No recorded traffic in window."
+        )
+
+        embed = discord.Embed(
+            title="🌸 Pollinations & Usage",
+            color=discord.Color.teal(),
+        )
+        embed.add_field(name="Account Balance", value=acct_str, inline=False)
+        embed.add_field(name="Live Catalog (Official Free/Quest)", value=cat_str, inline=False)
+        embed.add_field(name=f"Usage ({self.window_hours}h)", value=usage_str, inline=False)
+        embed.add_field(name="Top Models", value=models_str, inline=True)
+        embed.add_field(name="Top Features", value=features_str, inline=True)
+        if note:
+            embed.set_footer(text=note)
+        return embed
+
+    @discord.ui.button(label="1h", style=discord.ButtonStyle.secondary, row=0)
+    async def win_1h(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        self.window_hours = 1
+        embed = await self.build_embed()
+        await interaction.edit_original_response(embed=embed, view=self)
+
+    @discord.ui.button(label="24h", style=discord.ButtonStyle.secondary, row=0)
+    async def win_24h(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        self.window_hours = 24
+        embed = await self.build_embed()
+        await interaction.edit_original_response(embed=embed, view=self)
+
+    @discord.ui.button(label="7d", style=discord.ButtonStyle.secondary, row=0)
+    async def win_7d(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        self.window_hours = 168
+        embed = await self.build_embed()
+        await interaction.edit_original_response(embed=embed, view=self)
+
+    @discord.ui.button(
+        label="Refresh Catalog", style=discord.ButtonStyle.primary, emoji="🔄", row=1
+    )
+    async def sync_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        ok = await refresh_catalog()
+        note = "Catalog synced." if ok else f"Sync failed: {catalog.last_sync_error}"
+        embed = await self.build_embed(note=note)
+        await interaction.edit_original_response(embed=embed, view=self)
+
+    @discord.ui.button(
+        label="MCP & Sandboxes", style=discord.ButtonStyle.primary, emoji="🔌", row=1
+    )
+    async def mcp_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = MCPSandboxPanel(self.bot, self)
+        embed = view.build_embed()
+        await interaction.response.edit_message(embed=embed, view=view)
+
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, emoji="↩", row=1)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        embed = await self.parent.build_overview_embed()
+        await interaction.response.edit_message(embed=embed, view=self.parent)
+
+
+class MCPServerToggleSelect(discord.ui.Select):
+    def __init__(self, panel: "MCPSandboxPanel"):
+        self.panel = panel
+        options = []
+        for sid, cfg in MCP_SERVERS.items():
+            if cfg.get("group") == "internal":
+                continue
+            enabled = mcp_client.server_enabled.get(sid, False)
+            state_icon = "🟢" if enabled else "🔴"
+            tier = cfg["access_tier"].capitalize()
+            options.append(
+                discord.SelectOption(
+                    label=f"{state_icon} {cfg['name']}",
+                    value=sid,
+                    description=f"{tier} • {cfg['user_hourly_limit']}/hr user, {cfg['global_hourly_limit']}/hr global"[
+                        :100
+                    ],
+                )
+            )
+        super().__init__(
+            placeholder="Toggle MCP server...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=0,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        sid = self.values[0]
+        new_state = not mcp_client.server_enabled.get(sid, False)
+        mcp_client.server_enabled[sid] = new_state
+        self.panel.rebuild_select()
+        embed = self.panel.build_embed(note=f"{sid}: {'enabled' if new_state else 'disabled'}")
+        await interaction.response.edit_message(embed=embed, view=self.panel)
+
+
+class HourlySpendCapModal(discord.ui.Modal, title="Metered Hourly Spend Cap"):
+    cap_input = discord.ui.TextInput(
+        label="Max Hourly Metered Spend (USD / Pollen)",
+        placeholder="0.25",
+        max_length=8,
+        required=True,
+    )
+
+    def __init__(self, panel: "MCPSandboxPanel"):
+        super().__init__()
+        self.panel = panel
+        self.cap_input.default = f"{mcp_client.quota_guard.max_hourly_spend_usd:.2f}"
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            val = max(0.01, min(10.0, float(self.cap_input.value)))
+        except ValueError:
+            await interaction.response.send_message("❌ Invalid number.", ephemeral=True)
+            return
+        mcp_client.quota_guard.max_hourly_spend_usd = val
+        embed = self.panel.build_embed(note=f"Hourly cap set to ${val:.2f}")
+        await interaction.response.edit_message(embed=embed, view=self.panel)
+
+
+class MCPSandboxPanel(discord.ui.View):
+    def __init__(self, bot, parent: PollinationsPanel):
+        super().__init__(timeout=600)
+        self.bot = bot
+        self.parent = parent
+        self._select: MCPServerToggleSelect | None = None
+        self.rebuild_select()
+
+    def rebuild_select(self) -> None:
+        if self._select is not None:
+            self.remove_item(self._select)
+        self._select = MCPServerToggleSelect(self)
+        self.add_item(self._select)
+
+    def build_embed(self, note: str = "") -> discord.Embed:
+        quota = mcp_client.quota_guard.get_snapshot()
+        sb = cloud_sandbox_manager.get_status()
+
+        server_lines = []
+        for sid, cfg in MCP_SERVERS.items():
+            if cfg.get("group") == "internal":
+                continue
+            icon = "🟢" if mcp_client.is_server_enabled(sid) else "🔴"
+            calls = quota["hourly_calls_by_bucket"].get(f"mcp:{sid}", 0)
+            server_lines.append(f"{icon} `{sid}` ({cfg['access_tier']}) — `{calls}` calls/1h")
+
+        sb_calls_std = quota["hourly_calls_by_bucket"].get("sandbox:pollinations", 0)
+        sb_calls_lg = quota["hourly_calls_by_bucket"].get("sandbox:pollinations-large", 0)
+        sb_str = (
+            f"Status: {'🟢 On' if sb['enabled'] and mcp_client.enabled else '🔴 Off'}\n"
+            f"Templates: `pollinations` (`{sb_calls_std}`/1h), `pollinations-large` (`{sb_calls_lg}`/1h)\n"
+            f"Timeout Cap: `{sb['max_timeout_s']}s` • Max Concurrent: `{sb['max_concurrent']}`\n"
+            f"Active Now: `{sb['active_count']}` • Tracked Paused: `{sb['tracked_paused_count']}`"
+        )
+
+        budget_str = (
+            f"Global MCPs: {'🟢 On' if mcp_client.enabled else '🔴 Off'}\n"
+            f"Metered Spend (1h): `${quota['hourly_spend_usd']:.5f}` / `${quota['max_hourly_spend_usd']:.2f}`"
+        )
+
+        embed = discord.Embed(title="🔌 MCP & Sandboxes", color=discord.Color.blurple())
+        embed.add_field(name="Guardrails", value=budget_str, inline=False)
+        embed.add_field(name="Hosted MCP Servers", value="\n".join(server_lines), inline=False)
+        embed.add_field(name="Cloud Sandboxes", value=sb_str, inline=False)
+        if note:
+            embed.set_footer(text=note)
+        return embed
+
+    @discord.ui.button(label="Toggle MCPs", style=discord.ButtonStyle.secondary, row=1)
+    async def toggle_mcp_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        mcp_client.enabled = not mcp_client.enabled
+        embed = self.build_embed(
+            note=f"Global MCPs {'enabled' if mcp_client.enabled else 'disabled'}"
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="Toggle Sandboxes", style=discord.ButtonStyle.secondary, row=1)
+    async def toggle_sb_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cloud_sandbox_manager.enabled = not cloud_sandbox_manager.enabled
+        embed = self.build_embed(
+            note=f"Cloud sandboxes {'enabled' if cloud_sandbox_manager.enabled else 'disabled'}"
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="Hourly Cap", style=discord.ButtonStyle.primary, row=1)
+    async def cap_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(HourlySpendCapModal(self))
+
+    @discord.ui.button(
+        label="Pause All Sandboxes", style=discord.ButtonStyle.danger, emoji="⏸️", row=2
+    )
+    async def pause_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        paused = await cloud_sandbox_manager.pause_all_active()
+        embed = self.build_embed(note=f"Paused {paused} active sandbox(es).")
+        await interaction.edit_original_response(embed=embed, view=self)
+
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, emoji="↩", row=2)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        embed = await self.parent.build_embed()
+        await interaction.edit_original_response(embed=embed, view=self.parent)
 
 
 async def setup(bot):

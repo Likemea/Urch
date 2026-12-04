@@ -1,14 +1,20 @@
-# Urch/safeguard.py
+# systems/bot/safeguard.py
+"""
+Multi-stage content safety evaluator.
+Primary: FREE Pollinations Decision Model (/alpha/decisions).
+Fallback 1: FREE Pollinations qwen/qwen3guard-gen-8b.
+Fallback 2: Groq openai/gpt-oss-safeguard-20b.
+"""
+
 import json
+
+from systems.ai.decisions import decide_safeguard
 from systems.ai.providers import call_model_direct
 
 _SAFEGUARD_CAPS = {"reasoning_effort": True, "tools": False, "response_format": True}
 
 
-async def check_safeguard(conversation_context, user_input, model_output):
-    """
-    evaluates both input & output for safety violations via gpt-oss-safeguard-20b before final response
-    """
+def _build_legacy_eval_payload(conversation_context, user_input, model_output) -> dict:
     context_str = (
         "\n".join(
             [
@@ -36,8 +42,12 @@ async def check_safeguard(conversation_context, user_input, model_output):
         '  "violated_policy": "<Specific Policy Violated or None>"\n'
         "}"
     )
-    eval_prompt = f"[Recent Context]\n{context_str}\n\n[Current User Input]\n{user_input}\n\n[Model Output]\n{model_output}"
-    payload = {
+    eval_prompt = (
+        f"[Recent Context]\n{context_str}\n\n"
+        f"[Current User Input]\n{user_input}\n\n"
+        f"[Model Output]\n{model_output}"
+    )
+    return {
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": eval_prompt},
@@ -46,34 +56,57 @@ async def check_safeguard(conversation_context, user_input, model_output):
         "max_completion_tokens": 1024,
     }
 
+
+async def check_safeguard(conversation_context, user_input, model_output):
+    """Evaluate input and output for safety violations with FREE Pollinations-first fallbacks."""
+    errors: list[str] = []
+
+    # Stage 1: Calibrated FREE Pollinations Decision Model (/alpha/decisions)
     try:
-        primary_payload = dict(payload)
-        primary_payload["response_format"] = {"type": "json_object"}
-        primary_payload["reasoning_effort"] = "low"
+        return await decide_safeguard(conversation_context, user_input, model_output)
+    except Exception as e:
+        errors.append(f"decision:{e}")
+        print(f"Primary safeguard error (Decision Model): {e}. Trying Qwen3Guard...")
+
+    payload = _build_legacy_eval_payload(conversation_context, user_input, model_output)
+
+    # Stage 2: FREE Pollinations qwen/qwen3guard-gen-8b
+    try:
+        resp = await call_model_direct(
+            "pollinations",
+            "qwen/qwen3guard-gen-8b",
+            dict(payload),
+            caps=None,
+            timeout=12,
+            feature="safeguard",
+        )
+        content = resp["choices"][0]["message"]["content"].strip()
+        return json.loads(content)
+    except Exception as e2:
+        errors.append(f"qwen3guard:{e2}")
+        print(f"Secondary safeguard error (Pollinations Qwen3Guard): {e2}. Trying Groq...")
+
+    # Stage 3: Groq openai/gpt-oss-safeguard-20b
+    try:
+        groq_payload = dict(payload)
+        groq_payload["response_format"] = {"type": "json_object"}
+        groq_payload["reasoning_effort"] = "low"
 
         resp = await call_model_direct(
             "groq",
             "openai/gpt-oss-safeguard-20b",
-            primary_payload,
+            groq_payload,
             caps=_SAFEGUARD_CAPS,
             timeout=12,
+            feature="safeguard",
         )
         content = resp["choices"][0]["message"]["content"].strip()
         return json.loads(content)
-    except Exception as e:
-        print(f"Primary safeguard error (Groq): {e}. Attempting fallback...")
-
-        try:
-            fallback_payload = dict(payload)
-            resp = await call_model_direct(
-                "pollinations", "qwen-safety", fallback_payload, caps=None, timeout=15
-            )
-            content = resp["choices"][0]["message"]["content"].strip()
-            return json.loads(content)
-        except Exception as e2:
-            print(f"Fallback safeguard error (Pollinations): {e2}")
-            return {
-                "verdict": "safe",
-                "reasoning": f"Safeguard check failed: {e} | {e2}",
-                "violated_policy": "None",
-            }
+    except Exception as e3:
+        errors.append(f"groq:{e3}")
+        print(f"Tertiary safeguard error (Groq): {e3}")
+        return {
+            "verdict": "safe",
+            "reasoning": f"Safeguard check failed: {' | '.join(errors)}",
+            "violated_policy": "None",
+        }

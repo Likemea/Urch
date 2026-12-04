@@ -1,9 +1,13 @@
-import discord
-import urllib.parse
 import io
-import aiohttp
 import time
+import urllib.parse
+
+import aiohttp
+import discord
+
+from systems.ai.catalog import DEFAULT_IMAGE_MODEL, catalog
 from systems.ai.providers import PROVIDERS, get_session
+from systems.ai.usage import usage_tracker
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
@@ -22,9 +26,19 @@ async def _read_bounded(response: aiohttp.ClientResponse, max_bytes: int) -> byt
 
 
 async def generate_image(
-    prompt: str, model: str = "dreamshaper", width: int = 512, height: int = 512, **kwargs
-) -> discord.File:
-    """Generates an image via Pollinations.ai."""
+    prompt: str,
+    model: str = DEFAULT_IMAGE_MODEL,
+    width: int = 512,
+    height: int = 512,
+    *,
+    user_id: str | None = None,
+    feature: str = "image_gen",
+    **kwargs,
+) -> discord.File | None:
+    """Generate an image via Pollinations.ai using only budget-approved official models."""
+    entry = catalog.resolve_image_entry(model)
+    canonical_model = entry["id"]
+
     encoded_prompt = urllib.parse.quote(prompt)
     base_url = PROVIDERS["pollinations"]["image_url"]
     api_key = PROVIDERS["pollinations"]["api_key"]
@@ -36,7 +50,7 @@ async def generate_image(
         headers["Authorization"] = f"Bearer {api_key}"
 
     params = {
-        "model": model,
+        "model": canonical_model,
         "width": str(width),
         "height": str(height),
         "seed": str(kwargs.get("seed", -1)),
@@ -44,36 +58,68 @@ async def generate_image(
 
     if kwargs.get("enhance"):
         params["enhance"] = "true"
-
     if kwargs.get("transparent"):
         params["transparent"] = "true"
-
     if kwargs.get("safe"):
         params["safe"] = str(kwargs["safe"]).lower()
-
     if kwargs.get("image"):
         params["image"] = kwargs["image"]
 
-    if model == "gpt-image-2":
-        params["quality"] = kwargs.get("quality", "low")
-
+    start_ts = time.perf_counter()
     session = await get_session()
     async with session.get(
         url, headers=headers, params=params, timeout=aiohttp.ClientTimeout(total=120)
     ) as response:
+        elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
         if response.status == 200:
             data = await _read_bounded(response, MAX_IMAGE_BYTES)
             if data is None:
                 print("[ImageGen] Response exceeded maximum allowed size (10 MB)")
+                await usage_tracker.record(
+                    feature=feature,
+                    provider="pollinations",
+                    model_id=canonical_model,
+                    user_id=user_id,
+                    units=1.0,
+                    modality="image",
+                    latency_ms=elapsed_ms,
+                    status="error",
+                    error_code="SIZE_EXCEEDED",
+                    entry=entry,
+                )
                 return None
+
             image_binary = io.BytesIO(data)
             image_binary.seek(0)
 
             content_type = response.headers.get("Content-Type", "")
             ext = "jpg" if "jpeg" in content_type else "png"
 
-            print(f"[ImageGen] {prompt}")
+            await usage_tracker.record(
+                feature=feature,
+                provider="pollinations",
+                model_id=canonical_model,
+                user_id=user_id,
+                units=1.0,
+                modality="image",
+                latency_ms=elapsed_ms,
+                status="ok",
+                entry=entry,
+            )
+            print(f"[ImageGen] ({canonical_model}) {prompt}")
             return discord.File(fp=image_binary, filename=f"gen_{int(time.time())}.{ext}")
-        else:
-            print(f"[ImageGen] Failed with {response.status}")
-            return None
+
+        await usage_tracker.record(
+            feature=feature,
+            provider="pollinations",
+            model_id=canonical_model,
+            user_id=user_id,
+            units=0.0,
+            modality="image",
+            latency_ms=elapsed_ms,
+            status="error",
+            error_code=f"HTTP_{response.status}",
+            entry=entry,
+        )
+        print(f"[ImageGen] Failed with {response.status} for {canonical_model}")
+        return None

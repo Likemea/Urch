@@ -1,0 +1,241 @@
+# tests/ai/test_catalog.py
+"""Tests for Pollinations live catalog budget filtering, alias migration, health, and tiering."""
+
+from systems.ai.catalog import (
+    FALLBACK_MODEL_KEY,
+    ModelCatalog,
+    classify_access_tier,
+    compute_rate_limit_tier,
+    is_model_healthy,
+    is_model_within_budget,
+)
+
+
+def test_budget_filter_rejects_community_paid_and_excluded_modalities():
+    assert not is_model_within_budget(
+        {
+            "name": "community/user/free-model",
+            "category": "text",
+            "community": True,
+            "paid_only": False,
+            "pricing": {"currency": "pollen"},
+        }
+    )
+    assert not is_model_within_budget(
+        {
+            "name": "openai/paid-model",
+            "category": "text",
+            "community": False,
+            "paid_only": True,
+            "pricing": {"currency": "pollen", "promptTextTokens": "0.0000001"},
+        }
+    )
+    for cat in ("video", "3d", "realtime"):
+        assert not is_model_within_budget(
+            {
+                "name": f"vendor/{cat}-model",
+                "category": cat,
+                "community": False,
+                "paid_only": False,
+                "pricing": {"currency": "pollen"},
+            }
+        )
+
+
+def test_budget_filter_text_image_and_audio_ceilings():
+    # Text: <= $5 / 1M tokens passes; $7.50 / 1M completion rejected
+    assert is_model_within_budget(
+        {
+            "name": "openai/gpt-6-luna",
+            "category": "text",
+            "community": False,
+            "paid_only": False,
+            "pricing": {
+                "currency": "pollen",
+                "promptTextTokens": "0.000000075",
+                "completionTextTokens": "0.000000375",
+            },
+        }
+    )
+    assert not is_model_within_budget(
+        {
+            "name": "openai/gpt-6.2-sol",
+            "category": "text",
+            "community": False,
+            "paid_only": False,
+            "pricing": {
+                "currency": "pollen",
+                "promptTextTokens": "0.0000015",
+                "completionTextTokens": "0.0000075",
+            },
+        }
+    )
+
+    # Image flat-rate: $0.005 passes, $0.03 rejected
+    assert is_model_within_budget(
+        {
+            "name": "black-forest-labs/flux.2-klein-4b",
+            "category": "image",
+            "community": False,
+            "paid_only": False,
+            "flat_rate": True,
+            "pricing": {"currency": "pollen", "completionImageTokens": "0.005"},
+        }
+    )
+    assert not is_model_within_budget(
+        {
+            "name": "black-forest-labs/flux.1.1-pro",
+            "category": "image",
+            "community": False,
+            "paid_only": False,
+            "flat_rate": True,
+            "pricing": {"currency": "pollen", "completionImageTokens": "0.03"},
+        }
+    )
+    # Image non-flat per-token: 1024 * 0.0000075 = $0.00768 > $0.0055 -> rejected
+    assert not is_model_within_budget(
+        {
+            "name": "microsoft/mai-image-2.7-flash",
+            "category": "image",
+            "community": False,
+            "paid_only": False,
+            "flat_rate": False,
+            "pricing": {"currency": "pollen", "completionImageTokens": "0.0000075"},
+        }
+    )
+
+    # Audio TTS ($0.015 / 1K chars <= $0.20) & STT ($0.16 / hr <= $0.50) pass; expensive rejected
+    assert is_model_within_budget(
+        {
+            "name": "openai/tts-1",
+            "category": "audio",
+            "community": False,
+            "paid_only": False,
+            "input_modalities": ["text"],
+            "output_modalities": ["audio"],
+            "pricing": {"currency": "pollen", "completionAudioTokens": "0.000015"},
+        }
+    )
+    assert is_model_within_budget(
+        {
+            "name": "openai/whisper-large-v3",
+            "category": "audio",
+            "community": False,
+            "paid_only": False,
+            "input_modalities": ["audio"],
+            "output_modalities": ["text"],
+            "pricing": {"currency": "pollen", "promptAudioSeconds": "0.00004528"},
+        }
+    )
+    assert not is_model_within_budget(
+        {
+            "name": "vendor/expensive-stt",
+            "category": "audio",
+            "community": False,
+            "paid_only": False,
+            "input_modalities": ["audio"],
+            "output_modalities": ["text"],
+            "pricing": {"currency": "pollen", "promptAudioSeconds": "0.001"},
+        }
+    )
+
+
+def test_access_tier_and_rate_limit_tier_classification():
+    assert classify_access_tier({"paid_only": False, "pricing": {"currency": "pollen"}}) == "free"
+    assert (
+        classify_access_tier(
+            {"paid_only": False, "pricing": {"currency": "pollen", "promptTextTokens": "0.0000001"}}
+        )
+        == "quest"
+    )
+    assert classify_access_tier({"paid_only": True, "pricing": {}}) == "paid"
+
+    assert compute_rate_limit_tier({"provider": "pollinations", "access_tier": "free"}) == "light"
+    assert (
+        compute_rate_limit_tier(
+            {
+                "provider": "pollinations",
+                "access_tier": "quest",
+                "pricing": {"completionTextTokens": "0.000000375"},
+            }
+        )
+        == "light"
+    )
+    assert (
+        compute_rate_limit_tier(
+            {
+                "provider": "pollinations",
+                "access_tier": "quest",
+                "pricing": {"completionTextTokens": "0.000001875"},
+            }
+        )
+        == "medium"
+    )
+    assert (
+        compute_rate_limit_tier(
+            {
+                "provider": "pollinations",
+                "access_tier": "quest",
+                "pricing": {"completionTextTokens": "0.00000375"},
+            }
+        )
+        == "heavy"
+    )
+
+
+def test_catalog_in_place_refresh_legacy_resolution_and_health():
+    cat = ModelCatalog()
+    models_ref = cat.models
+    images_ref = cat.image_models
+
+    # Legacy migrations resolve cleanly to live official entries
+    assert cat.resolve_text_key("llama3.1-8b") == FALLBACK_MODEL_KEY
+    assert cat.resolve_text_key("openai") == "gpt-5.4-nano"
+    assert cat.resolve_text_key("openai/gpt-6-luna") == "gpt-6-luna"
+    assert cat.resolve_image_entry("dreamshaper")["id"] == "tongyi-mai/z-image-turbo"
+
+    # Health check skips down / low-success routes
+    assert not is_model_healthy({"health": {"status": "down", "success_rate": 0, "requests": 50}})
+    assert not is_model_healthy(
+        {"health": {"status": "degraded", "success_rate": 70.0, "requests": 20}}
+    )
+    assert is_model_healthy(
+        {"health": {"status": "healthy", "success_rate": 99.0, "requests": 100}}
+    )
+
+    # Decision candidates prioritize FREE models ahead of QUEST
+    dec_candidates = cat.get_decision_candidates()
+    assert dec_candidates[0]["access_tier"] == "free"
+
+    # In-place mutation preserves dict object identity
+    cat.apply_raw_pollinations(
+        [
+            {
+                "name": "tencent/hy4-flash",
+                "aliases": ["hy4-flash"],
+                "category": "text",
+                "publisher": "Tencent",
+                "community": False,
+                "paid_only": False,
+                "is_specialized": False,
+                "title": "Hy4 Flash",
+                "description": "Fast official text model.",
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"],
+                "tools": True,
+                "reasoning": True,
+                "supported_parameters": ["max_completion_tokens", "tools", "reasoning_effort"],
+                "pricing": {
+                    "currency": "pollen",
+                    "promptTextTokens": "0.00000007",
+                    "completionTextTokens": "0.000000281",
+                },
+                "health": {"status": "healthy", "success_rate": 98.1, "requests": 500},
+            }
+        ],
+        is_live=True,
+    )
+    assert cat.models is models_ref
+    assert cat.image_models is images_ref
+    assert "hy4-flash" in cat.models
+    assert cat.last_sync_ok is True

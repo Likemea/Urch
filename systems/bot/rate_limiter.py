@@ -9,24 +9,22 @@ Per-user token bucket rate limiter with dynamic global scaling.
 import time
 from collections import defaultdict, deque
 
+from systems.ai.catalog import catalog, compute_rate_limit_tier
+
 # ───────────────────────────────
 # MODEL TIERS
 # ───────────────────────────────
-# tier_key -> { models: [...], rps: float, rpm: int }
+# Static overrides for external providers + seed Pollinations baselines;
+# all live Pollinations models also resolve dynamically via compute_rate_limit_tier().
 DEFAULT_TIER_LIMITS = {
     "light": {
         "models": [
-            "community/ZapGaming/llama3.1-8b-xturbo",
-            "vendouple/muse-glimmer-30b:free",
-            "mikl-shortcuts/ministral-3",
-            "community/AkshayCoder48/gemini-2.5-flash",
-            "community/AkshayCoder48/gpt-4o-latest",
-            "community/AkshayCoder48/deepseek-v3",
-            "community/AkshayCoder48/step-3.7-flash",
-            "YoannDev90/poolside-laguna-s-2.1:free",
-            "openai",
-            "community/voodoohop/airforce-grok-4-fast",
-            "nemotron-3.5-lightning",
+            "nvidia/nemotron-3.5-lightning",
+            "openai/gpt-5-nano",
+            "openai/gpt-6-luna",
+            "openai/gpt-5.4-nano",
+            "z-ai/glm-5.3-flash",
+            "deepseek/deepseek-v4.1-flash",
             "gemma-4-26b-a4b-it",
             "gemma-4-31b-it",
             "gemini-3.5-flash-lite",
@@ -37,15 +35,21 @@ DEFAULT_TIER_LIMITS = {
     "medium": {
         "models": [
             "openai/gpt-oss-20b",
-            "deepseek/deepseek-v4.1-flash",
             "qwen/qwen3.8-27b",
-            "gpt-6-luna",
-            "z-ai/glm-5.3-flash",
+            "x-ai/grok-4.3",
         ],
         "rps": 0.25,
         "rpm": 4,
     },
-    "heavy": {"models": ["openai/gpt-oss-120b", "gemini-3.8-flash"], "rps": 0.125, "rpm": 2},
+    "heavy": {
+        "models": [
+            "openai/gpt-oss-120b",
+            "gemini-3.8-flash",
+            "openai/gpt-5.4-mini",
+        ],
+        "rps": 0.125,
+        "rpm": 2,
+    },
 }
 
 
@@ -208,10 +212,13 @@ class RateLimiter:
             return self.low_multiplier + ratio * (self.high_multiplier - self.low_multiplier)
 
     def _get_tier_for_model(self, model_id: str) -> str:
-        """Look up which tier a model belongs to. Default to 'medium'."""
+        """Look up which tier a model belongs to, using live catalog pricing for dynamic Pollinations models."""
         for tier_key, tier_data in self.tier_limits.items():
             if model_id in tier_data.get("models", []):
                 return tier_key
+        entry = catalog.get_entry_by_id(model_id)
+        if entry is not None:
+            return compute_rate_limit_tier(entry)
         return "medium"
 
     def check(

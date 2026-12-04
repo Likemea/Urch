@@ -1,19 +1,18 @@
 # Urch/commands/settings.py
-import json
-import os
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from systems.ai.catalog import catalog, is_model_healthy
 from systems.game.utils import (
-    get_user_ai_params,
-    set_user_ai_param,
     MODEL_LIST,
-    get_user_personas,
     add_new_persona,
     delete_user_persona,
-    equip_user_persona,
     edit_existing_persona,
+    equip_user_persona,
+    get_user_ai_params,
+    get_user_personas,
+    set_user_ai_param,
 )
 
 
@@ -45,7 +44,8 @@ class SettingsCommand(commands.Cog):
                 if v == "Auto":
                     val_str = "Auto"
                 else:
-                    val_str = MODEL_LIST.get(v, {}).get("disp", v)
+                    resolved = catalog.resolve_text_key(v) or v
+                    val_str = MODEL_LIST.get(resolved, {}).get("disp", v)
             elif k == "tooling":
                 if v in ("Auto", "True", "all"):
                     val_str = f"All tools enabled ({len(AVAILABLE_TOOLS)}/{len(AVAILABLE_TOOLS)})"
@@ -311,16 +311,21 @@ class PersonaModal(discord.ui.Modal):
 AVAILABLE_TOOLS = [
     ("web_search", "🔍 Web Search", "DuckDuckGo web searching"),
     ("fetch_webpage", "🌐 Fetch Webpage", "Read webpage content and articles"),
-    ("execute_code", "🐍 Code Execution", "Run Python 3 scripts & calculations"),
+    ("execute_code", "🐍 Code Execution", "Run local offline Python scripts"),
     ("generate_media", "🎨 Media Generation", "Generate AI images & TTS speech"),
     ("forum_post", "💬 Forum Post", "Create posts in #urch-bot forum"),
+    ("mcp_utilities", "🧰 MCP Utilities", "Calculators, research, packages, news, network"),
+    ("mcp_media", "📊 MCP Media", "Charts, Mermaid diagrams, tables, FFmpeg"),
+    ("cloud_sandbox", "☁️ Cloud Sandbox", "Guarded Pollinations Linux sandbox (30s)"),
 ]
 
 MODELS_PER_PAGE = 20
 
 
 def get_model_page_data():
-    items = list(MODEL_LIST.items())
+    items = [(k, v) for k, v in MODEL_LIST.items() if is_model_healthy(v)]
+    if not items:
+        items = list(MODEL_LIST.items())
     chunks = [items[i : i + MODELS_PER_PAGE] for i in range(0, len(items), MODELS_PER_PAGE)]
     return chunks if chunks else [[]]
 
@@ -331,27 +336,39 @@ class ModelSelect(discord.ui.Select):
         page = max(0, min(page, len(chunks) - 1))
         current_chunk = chunks[page]
 
+        resolved_current = (
+            "Auto"
+            if current_model == "Auto"
+            else (catalog.resolve_text_key(current_model) or str(current_model))
+        )
+
         options = []
         if page == 0:
             options.append(
-                discord.SelectOption(label="🔄 Auto", value="Auto", description="Let Urch choose")
+                discord.SelectOption(label="🔄 Auto", value="Auto", description="Automatic routing")
             )
         for key, info in current_chunk:
+            badges = []
+            if info.get("vision"):
+                badges.append("Vision")
+            if info.get("tools"):
+                badges.append("Tools")
+            tier_tag = info.get("access_tier", info.get("provider", "")).capitalize()
+            meta = f"{tier_tag} • {'/'.join(badges)}" if badges else tier_tag
             options.append(
-                discord.SelectOption(label=info["disp"], value=key, description=info["id"])
+                discord.SelectOption(
+                    label=str(info["disp"])[:100],
+                    value=key,
+                    description=f"{info['id']} ({meta})"[:100],
+                )
             )
 
         for opt in options:
-            if opt.value == str(current_model):
+            if opt.value == resolved_current:
                 opt.default = True
 
-        placeholder = (
-            f"Choose model (Page {page + 1}/{len(chunks)})"
-            if len(chunks) > 1
-            else "Choose your model"
-        )
         super().__init__(
-            placeholder=placeholder, min_values=1, max_values=1, options=options, row=0
+            placeholder="Choose model...", min_values=1, max_values=1, options=options, row=0
         )
         self.user_id = user_id
         self.page = page
@@ -366,16 +383,11 @@ class ModelSelect(discord.ui.Select):
 class ReasoningSelect(discord.ui.Select):
     def __init__(self, user_id, current_val):
         options = [
+            discord.SelectOption(label="Auto", value="auto", description="Decision-scaled depth"),
             discord.SelectOption(label="None", value="none", description="Fastest responses"),
-            discord.SelectOption(label="Low", value="low", description="Good for most tasks"),
-            discord.SelectOption(
-                label="Medium",
-                value="medium",
-                description="(Recommended) A balanced choice for general use and solid quality",
-            ),
-            discord.SelectOption(
-                label="High", value="high", description="Maximizes reasoning depth"
-            ),
+            discord.SelectOption(label="Low", value="low", description="Light reasoning"),
+            discord.SelectOption(label="Medium", value="medium", description="Balanced quality"),
+            discord.SelectOption(label="High", value="high", description="Maximum reasoning depth"),
         ]
 
         for opt in options:
@@ -448,11 +460,16 @@ class AdvancedSettingsView(discord.ui.View):
         self.parent_view = parent_view
 
         current_model = params.get("model", "Auto")
+        resolved_model = (
+            "Auto"
+            if current_model == "Auto"
+            else (catalog.resolve_text_key(current_model) or current_model)
+        )
         chunks = get_model_page_data()
         self.model_page = 0
-        if current_model != "Auto":
+        if resolved_model != "Auto":
             for idx, chunk in enumerate(chunks):
-                if any(key == current_model for key, _ in chunk):
+                if any(key == resolved_model for key, _ in chunk):
                     self.model_page = idx
                     break
 
@@ -497,8 +514,13 @@ class AdvancedSettingsView(discord.ui.View):
     def build_embed(self, user_params: dict) -> discord.Embed:
         desc = "## Current Configuration\n"
         model_key = user_params.get("model", "Auto")
+        resolved_key = (
+            "Auto" if model_key == "Auto" else (catalog.resolve_text_key(model_key) or model_key)
+        )
         model_disp = (
-            MODEL_LIST.get(model_key, {}).get("disp", model_key) if model_key != "Auto" else "Auto"
+            MODEL_LIST.get(resolved_key, {}).get("disp", model_key)
+            if resolved_key != "Auto"
+            else "Auto"
         )
 
         tooling_val = user_params.get("tooling", "Auto")

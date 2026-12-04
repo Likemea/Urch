@@ -286,6 +286,34 @@ class Database:
         """):
             pass
 
+        async with self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS ai_usage_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL NOT NULL,
+                feature TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                access_tier TEXT NOT NULL,
+                user_id TEXT,
+                prompt_tokens INTEGER DEFAULT 0,
+                completion_tokens INTEGER DEFAULT 0,
+                units REAL DEFAULT 0.0,
+                estimated_cost_usd REAL DEFAULT 0.0,
+                latency_ms REAL DEFAULT 0.0,
+                status TEXT DEFAULT 'ok',
+                error_code TEXT
+            )
+        """):
+            pass
+        async with self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_usage_time ON ai_usage_metrics (timestamp)"
+        ):
+            pass
+        async with self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_usage_model ON ai_usage_metrics (model_id, timestamp)"
+        ):
+            pass
+
         await self.conn.commit()
         await self._sanitize_glitched_potions()
         await self._migrate_v16_industrialization()
@@ -1951,6 +1979,160 @@ class Database:
                 stats["total_clovers"] = row[0] if row else 0
 
         return stats
+
+    async def record_ai_usage(
+        self,
+        *,
+        timestamp: float,
+        feature: str,
+        provider: str,
+        model_id: str,
+        access_tier: str,
+        user_id: Optional[str],
+        prompt_tokens: int,
+        completion_tokens: int,
+        units: float,
+        estimated_cost_usd: float,
+        latency_ms: float,
+        status: str,
+        error_code: Optional[str] = None,
+    ) -> None:
+        """Persist a single AI usage event for centralized budget telemetry."""
+        await self._check_conn()
+        async with self._lock:
+            async with self.conn.execute(
+                """
+                INSERT INTO ai_usage_metrics (
+                    timestamp, feature, provider, model_id, access_tier,
+                    user_id, prompt_tokens, completion_tokens, units,
+                    estimated_cost_usd, latency_ms, status, error_code
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    timestamp,
+                    feature,
+                    provider,
+                    model_id,
+                    access_tier,
+                    user_id,
+                    prompt_tokens,
+                    completion_tokens,
+                    units,
+                    estimated_cost_usd,
+                    latency_ms,
+                    status,
+                    error_code,
+                ),
+            ):
+                pass
+            await self._commit_if_not_in_tx()
+
+    async def get_ai_usage_summary(self, hours: int = 24) -> Dict[str, Any]:
+        """Aggregate AI usage, estimated Quest spend, and peak burst RPM over the last N hours."""
+        await self._check_conn()
+        cutoff = datetime.now(timezone.utc).timestamp() - (max(1, hours) * 3600)
+        async with self._lock:
+            async with self.conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_requests,
+                    SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_requests,
+                    SUM(CASE WHEN status = 'fallback' THEN 1 ELSE 0 END) AS fallback_requests,
+                    SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_requests,
+                    SUM(CASE WHEN access_tier = 'free' THEN 1 ELSE 0 END) AS free_requests,
+                    SUM(CASE WHEN access_tier = 'quest' THEN 1 ELSE 0 END) AS quest_requests,
+                    SUM(CASE WHEN access_tier = 'external' THEN 1 ELSE 0 END) AS external_requests,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0.0) AS estimated_cost_usd,
+                    COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
+                FROM ai_usage_metrics
+                WHERE timestamp >= ?
+                """,
+                (cutoff,),
+            ) as cur:
+                row = await cur.fetchone()
+
+            async with self.conn.execute(
+                """
+                SELECT COALESCE(MAX(cnt), 0) AS peak_rpm
+                FROM (
+                    SELECT CAST(timestamp / 60 AS INTEGER) AS minute_bucket, COUNT(*) AS cnt
+                    FROM ai_usage_metrics
+                    WHERE timestamp >= ?
+                    GROUP BY minute_bucket
+                )
+                """,
+                (cutoff,),
+            ) as cur:
+                peak_row = await cur.fetchone()
+
+            async with self.conn.execute(
+                """
+                SELECT model_id, COUNT(*) AS reqs, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost
+                FROM ai_usage_metrics
+                WHERE timestamp >= ?
+                GROUP BY model_id
+                ORDER BY cost DESC, reqs DESC
+                LIMIT 5
+                """,
+                (cutoff,),
+            ) as cur:
+                top_models = [
+                    {"model_id": r["model_id"], "requests": r["reqs"], "cost": r["cost"]}
+                    for r in await cur.fetchall()
+                ]
+
+            async with self.conn.execute(
+                """
+                SELECT feature, COUNT(*) AS reqs, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost
+                FROM ai_usage_metrics
+                WHERE timestamp >= ?
+                GROUP BY feature
+                ORDER BY cost DESC, reqs DESC
+                LIMIT 5
+                """,
+                (cutoff,),
+            ) as cur:
+                top_features = [
+                    {"feature": r["feature"], "requests": r["reqs"], "cost": r["cost"]}
+                    for r in await cur.fetchall()
+                ]
+
+            async with self.conn.execute(
+                """
+                SELECT user_id, COUNT(*) AS reqs, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost
+                FROM ai_usage_metrics
+                WHERE timestamp >= ? AND user_id IS NOT NULL
+                GROUP BY user_id
+                ORDER BY reqs DESC
+                LIMIT 5
+                """,
+                (cutoff,),
+            ) as cur:
+                top_users = [
+                    {"user_id": r["user_id"], "requests": r["reqs"], "cost": r["cost"]}
+                    for r in await cur.fetchall()
+                ]
+
+        return {
+            "hours": hours,
+            "total_requests": int(row["total_requests"] or 0) if row else 0,
+            "ok_requests": int(row["ok_requests"] or 0) if row else 0,
+            "fallback_requests": int(row["fallback_requests"] or 0) if row else 0,
+            "error_requests": int(row["error_requests"] or 0) if row else 0,
+            "free_requests": int(row["free_requests"] or 0) if row else 0,
+            "quest_requests": int(row["quest_requests"] or 0) if row else 0,
+            "external_requests": int(row["external_requests"] or 0) if row else 0,
+            "prompt_tokens": int(row["prompt_tokens"] or 0) if row else 0,
+            "completion_tokens": int(row["completion_tokens"] or 0) if row else 0,
+            "estimated_cost_usd": float(row["estimated_cost_usd"] or 0.0) if row else 0.0,
+            "avg_latency_ms": round(float(row["avg_latency_ms"] or 0.0), 1) if row else 0.0,
+            "peak_rpm": int(peak_row["peak_rpm"] or 0) if peak_row else 0,
+            "top_models": top_models,
+            "top_features": top_features,
+            "top_users": top_users,
+        }
 
     async def close(self):
         async with self._lock:
