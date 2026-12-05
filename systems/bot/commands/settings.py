@@ -4,6 +4,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from systems.ai.catalog import catalog, is_model_healthy
+from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
 from systems.game.utils import (
     MODEL_LIST,
     add_new_persona,
@@ -256,9 +257,6 @@ class PersonaModal(discord.ui.Modal):
         title = "Create New Persona" if mode == "create" else f"Edit: {persona_name}"
         super().__init__(title=title)
 
-        default_u = ""
-        default_a = ""
-
         if mode == "create":
             self.p_name = discord.ui.TextInput(
                 label="Persona Name", placeholder="My Persona", max_length=30, required=True
@@ -287,20 +285,41 @@ class PersonaModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         name = self.p_name.value if self.mode == "create" else self.target_name
+        user_p_val = self.user_p.value or ""
+        ai_p_val = self.ai_p.value or ""
+
+        if user_p_val.strip() or ai_p_val.strip():
+            # Defer before remote safeguard evaluation so Discord's 3s interaction window doesn't expire.
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+            safeguard_func = getattr(interaction.client, "check_safeguard", check_safeguard)
+            persona_payload = (
+                f"Persona name: {name}\nAbout user: {user_p_val}\nCustom instructions: {ai_p_val}"
+            )
+            sg_result = await evaluate_safeguard(
+                safeguard_func, [], persona_payload, "", fail_closed=True
+            )
+            if is_unsafe_verdict(sg_result):
+                policy = sg_result.get("violated_policy", "Safety Policy")
+                await interaction.followup.send(
+                    f"🛡️ Persona blocked by safeguard ({policy}).",
+                    ephemeral=True,
+                )
+                return
 
         if self.mode == "create":
-            success, msg = await add_new_persona(
-                self.user_id, name, self.user_p.value, self.ai_p.value
-            )
+            success, msg = await add_new_persona(self.user_id, name, user_p_val, ai_p_val)
             if success:
                 await equip_user_persona(self.user_id, name)
                 await self.view_obj.refresh_embed(
                     interaction, msg=f"✅ Created & Equipped **{name}**"
                 )
+            elif interaction.response.is_done():
+                await interaction.followup.send(f"❌ Error: {msg}", ephemeral=True)
             else:
                 await interaction.response.send_message(f"❌ Error: {msg}", ephemeral=True)
         else:
-            await edit_existing_persona(self.user_id, name, self.user_p.value, self.ai_p.value)
+            await edit_existing_persona(self.user_id, name, user_p_val, ai_p_val)
             await self.view_obj.refresh_embed(interaction, msg=f"✅ Updated **{name}**")
 
 

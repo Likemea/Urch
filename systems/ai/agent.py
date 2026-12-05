@@ -8,10 +8,18 @@ import discord
 
 from systems.ai.functions.dispatcher import dispatch_tool_call
 from systems.ai.functions.tools_schema import AGENT_TOOLS
+from systems.ai.prompts import resolve_enabled_tool_names, wrap_untrusted_tool_output
 from systems.ai.providers import FALLBACK_MODEL_KEY, MODELS, call_provider
 from systems.ai.usage import current_usage_user_id
 
 MAX_STEPS = 5
+
+# Reading untrusted external content taints the turn and blocks public forum posting.
+TAINT_SOURCE_TOOLS = frozenset({"web_search", "fetch_webpage", "mcp_utilities"})
+TAINT_BLOCKED_TOOLS = frozenset({"forum_post"})
+UNTRUSTED_OUTPUT_TOOLS = frozenset(
+    {"web_search", "fetch_webpage", "mcp_utilities", "execute_code", "cloud_sandbox"}
+)
 
 
 def _format_status_for_tools(tool_names: list[str]) -> str:
@@ -65,7 +73,7 @@ def _flatten_tool_history(messages: list) -> list:
 
         if role == "tool":
             tool_name = msg.get("name", "tool")
-            content = msg.get("content", "")
+            content = wrap_untrusted_tool_output(tool_name, str(msg.get("content", "")))
             flattened.append(
                 {
                     "role": "user",
@@ -111,17 +119,8 @@ async def run_agent_loop(
     model_used = model_info["id"]
 
     tooling_setting = user_params.get("tooling", "Auto")
-    if tooling_setting in ("False", "", "none"):
-        active_tools = []
-    elif tooling_setting in ("Auto", "True", "all"):
-        active_tools = list(AGENT_TOOLS)
-    elif isinstance(tooling_setting, list):
-        active_tools = [t for t in AGENT_TOOLS if t["function"]["name"] in tooling_setting]
-    elif isinstance(tooling_setting, str):
-        enabled_names = {x.strip() for x in tooling_setting.split(",") if x.strip()}
-        active_tools = [t for t in AGENT_TOOLS if t["function"]["name"] in enabled_names]
-    else:
-        active_tools = list(AGENT_TOOLS)
+    enabled_tool_names = set(resolve_enabled_tool_names(tooling_setting, AGENT_TOOLS))
+    active_tools = [t for t in AGENT_TOOLS if t["function"]["name"] in enabled_tool_names]
 
     supports_tools = bool(model_info.get("tools", False)) and bool(active_tools)
 
@@ -153,7 +152,13 @@ async def run_agent_loop(
         t["function"]["name"] for t in active_tools if isinstance(t, dict) and "function" in t
     }
 
-    context = {"files": [], "bot": bot, "user_id": user_params.get("user_id")}
+    context = {
+        "files": [],
+        "bot": bot,
+        "user_id": user_params.get("user_id"),
+        "tainted": False,
+    }
+    tainted_by: list[str] = []
     final_text = ""
     terminated_normally = False
     usage_token = current_usage_user_id.set(
@@ -217,16 +222,30 @@ async def run_agent_loop(
                 print(f"[Agent] Step {step + 1} invoking tool: {fn_name}({fn_args_str[:100]}...)")
 
                 if fn_name not in allowed_tool_names:
-                    tool_output = f"Error: Tool '{fn_name}' is disabled or not available."
+                    tool_content = f"Error: Tool '{fn_name}' is disabled or not available."
+                elif fn_name in TAINT_BLOCKED_TOOLS and tainted_by:
+                    tool_content = (
+                        f"Error: '{fn_name}' cannot be invoked in the same turn after reading "
+                        "external content. Ask the user to confirm in a separate message if they "
+                        "want a forum post created."
+                    )
                 else:
                     tool_output, _ = await dispatch_tool_call(fn_name, fn_args, context)
+                    if fn_name in TAINT_SOURCE_TOOLS:
+                        tainted_by.append(fn_name)
+                        context["tainted"] = True
+                    tool_content = (
+                        wrap_untrusted_tool_output(fn_name, str(tool_output))
+                        if fn_name in UNTRUSTED_OUTPUT_TOOLS
+                        else str(tool_output)
+                    )
 
                 payload["messages"].append(
                     {
                         "role": "tool",
                         "tool_call_id": call_id,
                         "name": fn_name,
-                        "content": str(tool_output),
+                        "content": tool_content,
                     }
                 )
 

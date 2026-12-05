@@ -15,7 +15,7 @@ from systems.ai.functions.image_gen import generate_image
 from systems.ai.functions.web_fetch import fetch_webpage
 from systems.ai.functions.web_search import web_search
 from systems.ai.mcp_client import MCP_SERVERS, mcp_client
-from systems.bot.safeguard import check_safeguard
+from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
 
 
 async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict) -> tuple[str, Any]:
@@ -74,18 +74,16 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 if not input_text:
                     return "Error: 'input' argument is required when media_type is 'audio'.", None
 
-                try:
-                    safeguard_result = await safeguard_func([], str(input_text), "")
-                    verdict = safeguard_result.get("verdict", "safe").lower()
-                    if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-                        reason = safeguard_result.get("reasoning", "Content flagged as unsafe.")
-                        policy = safeguard_result.get("violated_policy", "Unspecified policy.")
-                        return (
-                            f"Error: Audio generation blocked by safeguard policy ({policy}): {reason}",
-                            None,
-                        )
-                except Exception as e:
-                    print(f"[Dispatcher] Audio safeguard evaluation error: {e}")
+                safeguard_result = await evaluate_safeguard(
+                    safeguard_func, [], str(input_text), "", fail_closed=True
+                )
+                if is_unsafe_verdict(safeguard_result):
+                    reason = safeguard_result.get("reasoning", "Content flagged as unsafe.")
+                    policy = safeguard_result.get("violated_policy", "Unspecified policy.")
+                    return (
+                        f"Error: Audio generation blocked by safeguard policy ({policy}): {reason}",
+                        None,
+                    )
 
                 voice = args.get("voice", "nova")
                 speed = args.get("speed", 1.0)
@@ -118,18 +116,16 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 if not prompt:
                     return "Error: 'prompt' argument is required when media_type is 'image'.", None
 
-                try:
-                    safeguard_result = await safeguard_func([], str(prompt), "")
-                    verdict = safeguard_result.get("verdict", "safe").lower()
-                    if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-                        reason = safeguard_result.get("reasoning", "Content flagged as unsafe.")
-                        policy = safeguard_result.get("violated_policy", "Unspecified policy.")
-                        return (
-                            f"Error: Image generation blocked by safeguard policy ({policy}): {reason}",
-                            None,
-                        )
-                except Exception as e:
-                    print(f"[Dispatcher] Image safeguard evaluation error: {e}")
+                safeguard_result = await evaluate_safeguard(
+                    safeguard_func, [], str(prompt), "", fail_closed=True
+                )
+                if is_unsafe_verdict(safeguard_result):
+                    reason = safeguard_result.get("reasoning", "Content flagged as unsafe.")
+                    policy = safeguard_result.get("violated_policy", "Unspecified policy.")
+                    return (
+                        f"Error: Image generation blocked by safeguard policy ({policy}): {reason}",
+                        None,
+                    )
 
                 model = args.get("model", "zimage")
                 discord_file = await generate_image(
@@ -213,19 +209,17 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 safeguard_func = (
                     getattr(bot, "check_safeguard", check_safeguard) if bot else check_safeguard
                 )
-                try:
-                    preview = json.dumps(tool_args or {})[:1500]
-                    sg = await safeguard_func([], f"{server}/{target_tool}: {preview}", "")
-                    verdict = str(sg.get("verdict", "safe")).lower()
-                    if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-                        reason = sg.get("reasoning", "Content flagged as unsafe.")
-                        policy = sg.get("violated_policy", "Unspecified policy.")
-                        return (
-                            f"Error: Media MCP blocked by safeguard policy ({policy}): {reason}",
-                            None,
-                        )
-                except Exception as e:
-                    print(f"[Dispatcher] MCP media safeguard evaluation error: {e}")
+                preview = json.dumps(tool_args or {})[:1500]
+                sg = await evaluate_safeguard(
+                    safeguard_func, [], f"{server}/{target_tool}: {preview}", "", fail_closed=True
+                )
+                if is_unsafe_verdict(sg):
+                    reason = sg.get("reasoning", "Content flagged as unsafe.")
+                    policy = sg.get("violated_policy", "Unspecified policy.")
+                    return (
+                        f"Error: Media MCP blocked by safeguard policy ({policy}): {reason}",
+                        None,
+                    )
 
             output_text, generated_files = await mcp_client.call_tool(
                 server,
@@ -249,21 +243,17 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
             safeguard_func = (
                 getattr(bot, "check_safeguard", check_safeguard) if bot else check_safeguard
             )
-            try:
-                eval_text = command
-                if isinstance(files_map, dict) and files_map:
-                    eval_text += "\n" + json.dumps(files_map)[:1000]
-                sg = await safeguard_func([], eval_text, "")
-                verdict = str(sg.get("verdict", "safe")).lower()
-                if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-                    reason = sg.get("reasoning", "Command flagged as unsafe.")
-                    policy = sg.get("violated_policy", "Unspecified policy.")
-                    return (
-                        f"Error: Cloud sandbox blocked by safeguard policy ({policy}): {reason}",
-                        None,
-                    )
-            except Exception as e:
-                print(f"[Dispatcher] Cloud sandbox safeguard evaluation error: {e}")
+            eval_text = command
+            if isinstance(files_map, dict) and files_map:
+                eval_text += "\n" + json.dumps(files_map)[:1000]
+            sg = await evaluate_safeguard(safeguard_func, [], eval_text, "", fail_closed=True)
+            if is_unsafe_verdict(sg):
+                reason = sg.get("reasoning", "Command flagged as unsafe.")
+                policy = sg.get("violated_policy", "Unspecified policy.")
+                return (
+                    f"Error: Cloud sandbox blocked by safeguard policy ({policy}): {reason}",
+                    None,
+                )
 
             output_text = await cloud_sandbox_manager.run(
                 command,

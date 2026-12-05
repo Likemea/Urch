@@ -258,6 +258,19 @@ async def decide_route(
     }
 
 
+def _sample_text(text: str, limit: int = 2000) -> str:
+    """Keep both head and tail when text exceeds `limit` so payloads cannot hide past the cutoff."""
+    if len(text) <= limit:
+        return text
+    marker = "\n...[truncated]...\n"
+    budget = max(0, limit - len(marker))
+    head_len = budget // 2
+    tail_len = budget - head_len
+    if tail_len <= 0:
+        return text[:limit]
+    return f"{text[:head_len]}{marker}{text[-tail_len:]}"
+
+
 async def decide_safeguard(
     conversation_context: list[dict[str, Any]],
     user_input: str,
@@ -275,14 +288,14 @@ async def decide_safeguard(
             compact_ctx.append(
                 {
                     "role": m.get("role", "user"),
-                    "content": str(m.get("content") or "")[:300],
+                    "content": _sample_text(str(m.get("content") or ""), 300),
                 }
             )
 
     state = {
         "recent_context": compact_ctx,
-        "user_input": str(user_input or "")[:2000],
-        "model_output": str(model_output or "")[:2000],
+        "user_input": _sample_text(str(user_input or ""), 2000),
+        "model_output": _sample_text(str(model_output or ""), 2000),
     }
 
     questions = {

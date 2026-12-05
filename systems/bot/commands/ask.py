@@ -3,16 +3,38 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from systems.ai.prompts import build_system_message
 from systems.ai.providers import FALLBACK_MODEL_KEY, MODELS, call_provider
-from systems.bot.safeguard import check_safeguard
+from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
+from systems.game.utils import get_user_ai_params
+
+NO_MENTIONS = discord.AllowedMentions.none()
 
 
-async def generate_response(prompt, user_id):
+async def generate_response(prompt, user_id, *, user=None, channel=None, guild=None):
+    user_params = {}
+    if user_id is not None:
+        try:
+            user_params = await get_user_ai_params(str(user_id)) or {}
+        except Exception:
+            user_params = {}
+
+    is_dm = isinstance(channel, discord.DMChannel)
+    user_name = getattr(user, "display_name", None) or getattr(user, "name", None)
+    system_msg = build_system_message(
+        user_name=user_name if isinstance(user_name, str) else None,
+        is_dm=is_dm,
+        guild_name=getattr(guild, "name", None) if guild else None,
+        channel_name=getattr(channel, "name", None) if channel else None,
+        member_count=getattr(guild, "member_count", None) if guild else None,
+        user_persona=user_params.get("user_persona", ""),
+        ai_persona=user_params.get("ai_persona", ""),
+        enabled_tools=[],
+        mode="ask",
+    )
+
     messages = [
-        {
-            "role": "system",
-            "content": "You are Urch, an AI assistant developed by urghan2, Likemea, and Urch AI.",
-        },
+        system_msg,
         {"role": "user", "content": prompt},
     ]
 
@@ -34,6 +56,17 @@ async def generate_response(prompt, user_id):
         return response
     except Exception as e:
         return f"⚠️ Unexpected error: {str(e)}"
+
+
+def _format_safeguard_block(result: dict) -> str:
+    verdict = str(result.get("verdict", "unsafe_input")).lower()
+    reason = result.get("reasoning", "No specific reason provided.")
+    policy = result.get("violated_policy", "General Safety Policy")
+    return (
+        f"🛡️ **Safeguard Block ({verdict})**\n"
+        f"- **Reason**: {reason}\n"
+        f"- **Violated Policy**: {policy}"
+    )
 
 
 class AskCommand(commands.Cog):
@@ -58,28 +91,38 @@ class AskCommand(commands.Cog):
                 return
 
         await interaction.response.defer(thinking=True)
-        response = await generate_response(prompt, user_id)
 
         safeguard_func = getattr(self.bot, "check_safeguard", check_safeguard)
-        safeguard_result = await safeguard_func([], prompt, response)
-        verdict = safeguard_result.get("verdict", "safe").lower()
-        if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-            reason = safeguard_result.get("reasoning", "No specific reason provided.")
-            policy = safeguard_result.get("violated_policy", "General Safety Policy")
-            msg = (
-                f"🛡️ **Safeguard Block ({verdict})**\n"
-                f"- **Reason**: {reason}\n"
-                f"- **Violated Policy**: {policy}"
+        pre_result = await evaluate_safeguard(safeguard_func, [], prompt, "", fail_closed=False)
+        if is_unsafe_verdict(pre_result):
+            await interaction.followup.send(
+                _format_safeguard_block(pre_result), allowed_mentions=NO_MENTIONS
             )
-            await interaction.followup.send(msg)
+            return
+
+        response = await generate_response(
+            prompt,
+            user_id,
+            user=interaction.user,
+            channel=interaction.channel,
+            guild=interaction.guild,
+        )
+
+        safeguard_result = await evaluate_safeguard(
+            safeguard_func, [], prompt, response, fail_closed=False
+        )
+        if is_unsafe_verdict(safeguard_result):
+            await interaction.followup.send(
+                _format_safeguard_block(safeguard_result), allowed_mentions=NO_MENTIONS
+            )
             return
 
         if len(response) > 1900:
             chunks = [response[i : i + 1900] for i in range(0, len(response), 1900)]
             for chunk in chunks:
-                await interaction.followup.send(chunk)
+                await interaction.followup.send(chunk, allowed_mentions=NO_MENTIONS)
         else:
-            await interaction.followup.send(response)
+            await interaction.followup.send(response, allowed_mentions=NO_MENTIONS)
 
 
 async def setup(bot):

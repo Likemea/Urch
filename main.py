@@ -45,6 +45,20 @@ from systems.ai.providers import (
     refresh_catalog,
 )
 from systems.ai.agent import run_agent_loop
+from systems.ai.functions.tools_schema import AGENT_TOOLS
+from systems.ai.prompts import (
+    build_system_message,
+    format_speaker_message,
+    resolve_enabled_tool_names,
+    strip_speaker_prefix,
+)
+from systems.bot.safeguard import (
+    check_safeguard,
+    evaluate_safeguard,
+    is_unsafe_verdict,
+)
+
+NO_MENTIONS = discord.AllowedMentions.none()
 
 intents = discord.Intents.default()
 intents.messages = True
@@ -98,35 +112,33 @@ async def initialize_database():
     print("✅ Database ready!")
 
 
-async def build_contextual_system_message(user: discord.User, channel, guild=None):
+async def build_contextual_system_message(
+    user: discord.User,
+    channel,
+    guild=None,
+    *,
+    enabled_tools=None,
+    user_params=None,
+):
     if user is None:
-        return {
-            "role": "system",
-            "content": "<system>\nYou are Urch, an AI assistant developed by urghan2, Likemea, and Urch AI.\n</system>",
-        }
-    user_params = await get_user_ai_params(str(user.id))
-    user_persona = user_params.get("user_persona", "")
-    ai_persona = user_params.get("ai_persona", "")
+        return build_system_message(enabled_tools=enabled_tools, mode="chat")
 
-    base_content = f"<system>\nYou are Urch, an AI assistant developed by urghan2, Likemea, and Urch AI.\n</system>"
+    if user_params is None:
+        user_params = await get_user_ai_params(str(user.id)) or {}
 
-    if isinstance(channel, discord.DMChannel):
-        context = f"<context>In a DM with user: {user.name}\n</context>"
-    else:
-        guild_name = guild.name if guild else "Group Chat"
-        channel_name = channel.name if hasattr(channel, "name") else "group-chat"
-        member_count = guild.member_count if guild else "10"
-        context = f"<context>In a Discord server.\nServer: {guild_name} (Members: {member_count})\nChannel: #{channel_name}\nUser: {user.name}\n</context>"
-
-    extras = []
-    if user_persona:
-        extras.append(f"\n\n<user_info>\n{user_persona}\n</user_info>")
-    if ai_persona:
-        extras.append(f"\n\n<ai_info>\n{ai_persona}\n</ai_info>")
-
-    full_content = f"{base_content} {context}{''.join(extras)}"
-
-    return {"role": "system", "content": full_content}
+    is_dm = isinstance(channel, discord.DMChannel)
+    user_name = getattr(user, "display_name", None) or getattr(user, "name", None)
+    return build_system_message(
+        user_name=user_name if isinstance(user_name, str) else None,
+        is_dm=is_dm,
+        guild_name=getattr(guild, "name", None) if guild else None,
+        channel_name=getattr(channel, "name", None) if channel else None,
+        member_count=getattr(guild, "member_count", None) if guild else None,
+        user_persona=user_params.get("user_persona", ""),
+        ai_persona=user_params.get("ai_persona", ""),
+        enabled_tools=enabled_tools,
+        mode="chat",
+    )
 
 
 # ───────────────────────────────
@@ -306,8 +318,6 @@ async def generate_response(
     message_obj=None,
     status_message=None,
 ):
-    system_msg = await build_contextual_system_message(user, channel, guild)
-
     user_params = await get_user_ai_params(user_id) or DEFAULT_AI_PARAMS
 
     rl = getattr(bot, "rate_limiter", None)
@@ -327,17 +337,27 @@ async def generate_response(
         except Exception as e:
             print(f"Rate limiter pre-check error: {e}")
 
-    # 2 turns of chat for routing
+    # 2 turns of chat for routing + parallel input pre-gate so unsafe prompts stop before tools run.
     recent_history = conversation_history[-5:-1] if len(conversation_history) > 1 else []
 
     routing_params = dict(user_params)
     routing_params["user_id"] = str(user_id)
-    chosen_model, routing_hints = await _route_with_hints(
-        prompt if not image_url else f"{prompt} [User attached an image]",
-        history=recent_history,
-        user_params=routing_params,
-        image_url=image_url,
+    (chosen_model, routing_hints), pre_safeguard = await asyncio.gather(
+        _route_with_hints(
+            prompt if not image_url else f"{prompt} [User attached an image]",
+            history=recent_history,
+            user_params=routing_params,
+            image_url=image_url,
+        ),
+        evaluate_safeguard(check_safeguard, recent_history, prompt, "", fail_closed=False),
     )
+    if is_unsafe_verdict(pre_safeguard):
+        return {
+            "blocked": True,
+            "raw_response": "Sorry, something went wrong. Please try again.",
+            "safeguard": pre_safeguard,
+        }
+
     chosen_key = next((k for k, v in MODELS.items() if v is chosen_model), FALLBACK_MODEL_KEY)
     print(
         f"Picked model: {chosen_model['id']} (key={chosen_key}, provider={chosen_model['provider']})"
@@ -356,6 +376,32 @@ async def generate_response(
                 return {"error": msg}
         except Exception as e:
             print(f"Rate limiter error: {e}")
+
+    user_params_copy = dict(user_params)
+    user_params_copy["user_id"] = str(user_id)
+    if (
+        user_params_copy.get("tooling", "Auto") == "Auto"
+        and routing_hints.get("needs_tools") is False
+    ):
+        # Skip tool schemas when the decision router is confident no external tools are needed.
+        user_params_copy["tooling"] = "False"
+    if str(user_params_copy.get("reasoning", "none")).lower() == "auto" and routing_hints.get(
+        "suggested_reasoning"
+    ):
+        user_params_copy["reasoning"] = routing_hints["suggested_reasoning"]
+
+    effective_tools = (
+        resolve_enabled_tool_names(user_params_copy.get("tooling", "Auto"), AGENT_TOOLS)
+        if chosen_model.get("tools")
+        else []
+    )
+    system_msg = await build_contextual_system_message(
+        user,
+        channel,
+        guild,
+        enabled_tools=effective_tools,
+        user_params=user_params,
+    )
 
     messages = [system_msg]
     for m in conversation_history:
@@ -410,18 +456,6 @@ async def generate_response(
             existing_msg=message_obj if is_regeneration else None,
         )
 
-    user_params_copy = dict(user_params)
-    user_params_copy["user_id"] = str(user_id)
-    if (
-        user_params_copy.get("tooling", "Auto") == "Auto"
-        and routing_hints.get("needs_tools") is False
-    ):
-        # Skip tool schemas when the decision router is confident no external tools are needed.
-        user_params_copy["tooling"] = "False"
-    if str(user_params_copy.get("reasoning", "none")).lower() == "auto" and routing_hints.get(
-        "suggested_reasoning"
-    ):
-        user_params_copy["reasoning"] = routing_hints["suggested_reasoning"]
     return await run_agent_loop(
         chosen_key, messages, user_params_copy, status_message=status_message, bot=bot
     )
@@ -450,12 +484,12 @@ async def handle_streaming_response(
     if existing_msg:
         target_msg = existing_msg
         try:
-            await target_msg.edit(content="" + cursor)
+            await target_msg.edit(content="" + cursor, allowed_mentions=NO_MENTIONS)
         except:
             pass
     else:
         target_msg = await message.channel.send(
-            "" + cursor, reference=message, mention_author=False
+            "" + cursor, reference=message, mention_author=False, allowed_mentions=NO_MENTIONS
         )
 
     try:
@@ -469,7 +503,9 @@ async def handle_streaming_response(
                         display = display[-1900:]
 
                     try:
-                        await target_msg.edit(content=display + cursor)
+                        await target_msg.edit(
+                            content=display + cursor, allowed_mentions=NO_MENTIONS
+                        )
                     except Exception as e:
                         print(f"Stream edit error: {e}")
 
@@ -480,18 +516,15 @@ async def handle_streaming_response(
             final_content = fails[7]
 
         recent_context = conversation_history[-5:] if conversation_history else []
-        safeguard_result = await check_safeguard(
-            recent_context, prompt or "Unknown Prompt", final_content
+        safeguard_result = await evaluate_safeguard(
+            check_safeguard, recent_context, prompt or "Unknown Prompt", final_content
         )
-        verdict = safeguard_result.get("verdict", "safe").lower()
 
-        if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-            reason = safeguard_result.get("reasoning", "Unknown reason.")
-            policy = safeguard_result.get("violated_policy", "Unspecified policy.")
+        if is_unsafe_verdict(safeguard_result):
             warning_text = "Sorry, something went wrong. Please try again."
 
             channel_id = str(message.channel.id) if message and message.channel else None
-            await target_msg.edit(content=warning_text)
+            await target_msg.edit(content=warning_text, allowed_mentions=NO_MENTIONS)
             if existing_msg:
                 await update_message_in_history(
                     user_id_str,
@@ -526,12 +559,12 @@ async def handle_streaming_response(
         sent_ids = [target_msg.id]
         if len(final_content) > 2000:
             chunks = split_message(final_content)
-            await target_msg.edit(content=chunks[0])
+            await target_msg.edit(content=chunks[0], allowed_mentions=NO_MENTIONS)
             for chunk in chunks[1:]:
-                extra_msg = await message.channel.send(chunk)
+                extra_msg = await message.channel.send(chunk, allowed_mentions=NO_MENTIONS)
                 sent_ids.append(extra_msg.id)
         else:
-            await target_msg.edit(content=final_content)
+            await target_msg.edit(content=final_content, allowed_mentions=NO_MENTIONS)
 
         if existing_msg:
             await update_message_in_history(
@@ -565,16 +598,10 @@ async def handle_streaming_response(
         error_msg = f"⚠️ Streaming error: {e}"
         print(f"Streaming error: {e}")
         try:
-            await target_msg.edit(content=error_msg)
-        except:
+            await target_msg.edit(content=error_msg, allowed_mentions=NO_MENTIONS)
+        except Exception:
             pass
         return {"error": error_msg}
-
-
-# ───────────────────────────────
-# SAFEGUARD
-# ───────────────────────────────
-from systems.bot.safeguard import check_safeguard, _SAFEGUARD_CAPS
 
 
 # ───────────────────────────────
@@ -683,12 +710,18 @@ async def on_message(message):
             try:
                 image_url = None
                 prompt = None
+                speaker_name = getattr(message.author, "display_name", None) or getattr(
+                    message.author, "name", None
+                )
 
                 if has_image:
                     image_url = message.attachments[0].url
                     raw_prompt = message.content.strip() or "Please describe the image."
                     prompt = raw_prompt
-                    stored_content = f"[Image: {image_url}] {raw_prompt}"
+                    stored_prompt = (
+                        raw_prompt if is_dm else format_speaker_message(speaker_name, raw_prompt)
+                    )
+                    stored_content = f"[Image: {image_url}] {stored_prompt}"
                     await append_message_for_context(
                         user_id_str,
                         is_dm,
@@ -701,11 +734,14 @@ async def on_message(message):
                     )
                 else:
                     prompt = message.content.strip()
+                    stored_prompt = (
+                        prompt if is_dm else format_speaker_message(speaker_name, prompt)
+                    )
                     await append_message_for_context(
                         user_id_str,
                         is_dm,
                         "user",
-                        prompt,
+                        stored_prompt,
                         guild_id,
                         channel_id=channel_id,
                         message_ids=[message.id],
@@ -735,13 +771,15 @@ async def on_message(message):
                     raw = response["raw_response"]
                     files_to_send = response.get("files", [])
 
-                    recent_context = messages_copy[-5:-1] if len(messages_copy) > 1 else []
-                    safeguard_result = await check_safeguard(recent_context, prompt, raw)
-                    verdict = safeguard_result.get("verdict", "safe").lower()
+                    blocked = bool(response.get("blocked"))
+                    if not blocked:
+                        recent_context = messages_copy[-5:-1] if len(messages_copy) > 1 else []
+                        safeguard_result = await evaluate_safeguard(
+                            check_safeguard, recent_context, prompt, raw, fail_closed=False
+                        )
+                        blocked = is_unsafe_verdict(safeguard_result)
 
-                    if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-                        reason = safeguard_result.get("reasoning", "Unknown reason.")
-                        policy = safeguard_result.get("violated_policy", "Unspecified policy.")
+                    if blocked:
                         warning_text = "Sorry, something went wrong. Please try again."
 
                         sent_ids = await reply_via_status(status_msg, message.channel, warning_text)
@@ -778,10 +816,14 @@ async def on_message(message):
                             chunks = ["*(Empty response)*"]
                         try:
                             if status_msg:
-                                await status_msg.edit(content=chunks[0])
+                                await status_msg.edit(
+                                    content=chunks[0], allowed_mentions=NO_MENTIONS
+                                )
                                 sent_msgs = [status_msg]
                                 for chunk in chunks[1:]:
-                                    extra_msg = await message.channel.send(content=chunk)
+                                    extra_msg = await message.channel.send(
+                                        content=chunk, allowed_mentions=NO_MENTIONS
+                                    )
                                     sent_msgs.append(extra_msg)
                                 sent_ids = [m.id for m in sent_msgs]
                             else:
@@ -841,18 +883,8 @@ async def on_message(message):
 
 @bot.event
 async def on_message_edit(before, after):
-    if before.author == bot.user:
-        return
-
-    is_dm = isinstance(before.channel, discord.DMChannel)
-    user_id_str = str(before.author.id)
-    guild_id = str(before.guild.id) if before.guild else None
-    channel_id = str(before.channel.id)
-
-    if before.content != after.content:
-        await update_message_in_history(
-            user_id_str, is_dm, guild_id, before.id, after.content, channel_id=channel_id
-        )
+    # Keep conversation_history immutable after recording so edited messages cannot silently poison context.
+    return
 
 
 @bot.event
@@ -963,11 +995,11 @@ async def on_raw_reaction_add(payload):
                     if prompt.startswith("[Image: ") and "] " in prompt:
                         img_part, raw_p = prompt.split("] ", 1)
                         image_url = img_part[len("[Image: ") :]
-                        prompt_to_send = raw_p
+                        prompt_to_send = strip_speaker_prefix(raw_p)
                     elif prompt.startswith("[Image attached] "):
-                        prompt_to_send = prompt[len("[Image attached] ") :]
+                        prompt_to_send = strip_speaker_prefix(prompt[len("[Image attached] ") :])
                     else:
-                        prompt_to_send = prompt
+                        prompt_to_send = strip_speaker_prefix(prompt)
 
                     context.append({"role": "user", "content": prompt})
 
@@ -994,7 +1026,7 @@ async def on_raw_reaction_add(payload):
                         user=user_obj,
                         channel=channel,
                         guild=message.guild,
-                        stream=True,
+                        stream=False,
                         message_obj=message,
                     )
 
@@ -1006,18 +1038,23 @@ async def on_raw_reaction_add(payload):
                         raw = response["raw_response"]
                         files_to_send = response.get("files", [])
 
-                        recent_context = context[-7:-1] if len(context) > 1 else []
-                        safeguard_result = await check_safeguard(
-                            recent_context, prompt_to_send, raw
-                        )
-                        verdict = safeguard_result.get("verdict", "safe").lower()
+                        blocked = bool(response.get("blocked"))
+                        if not blocked:
+                            recent_context = context[-7:-1] if len(context) > 1 else []
+                            safeguard_result = await evaluate_safeguard(
+                                check_safeguard,
+                                recent_context,
+                                prompt_to_send,
+                                raw,
+                                fail_closed=False,
+                            )
+                            blocked = is_unsafe_verdict(safeguard_result)
 
-                        if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-                            reason = safeguard_result.get("reasoning", "Unknown reason.")
-                            policy = safeguard_result.get("violated_policy", "Unspecified policy.")
-
+                        if blocked:
                             warning_text = "Sorry, something went wrong. Please try again."
-                            await message.edit(content=warning_text, attachments=[])
+                            await message.edit(
+                                content=warning_text, attachments=[], allowed_mentions=NO_MENTIONS
+                            )
                             await update_message_in_history(
                                 user_id_str,
                                 is_dm,
@@ -1038,23 +1075,33 @@ async def on_raw_reaction_add(payload):
 
                         if files_to_send:
                             try:
-                                await message.edit(content=chunks[0], attachments=files_to_send)
+                                await message.edit(
+                                    content=chunks[0],
+                                    attachments=files_to_send,
+                                    allowed_mentions=NO_MENTIONS,
+                                )
                             except Exception:
-                                await message.edit(content=chunks[0], attachments=[])
+                                await message.edit(
+                                    content=chunks[0], attachments=[], allowed_mentions=NO_MENTIONS
+                                )
                                 extra_file_msg = await message.channel.send(
                                     files=files_to_send,
                                     reference=message,
                                     mention_author=False,
+                                    allowed_mentions=NO_MENTIONS,
                                 )
                                 sent_ids.append(extra_file_msg.id)
                         else:
-                            await message.edit(content=chunks[0], attachments=[])
+                            await message.edit(
+                                content=chunks[0], attachments=[], allowed_mentions=NO_MENTIONS
+                            )
 
                         for chunk in chunks[1:]:
                             extra_msg = await message.channel.send(
                                 content=chunk,
                                 reference=message,
                                 mention_author=False,
+                                allowed_mentions=NO_MENTIONS,
                             )
                             sent_ids.append(extra_msg.id)
 
@@ -1071,6 +1118,7 @@ async def on_raw_reaction_add(payload):
                         await message.edit(
                             content=f"⚠️ Regeneration failed: {response.get('error', 'Unknown')}",
                             attachments=[],
+                            allowed_mentions=NO_MENTIONS,
                         )
                 else:
                     await message.channel.send(
@@ -1118,26 +1166,37 @@ async def send_long_message(
         if i == 0:
             if files:
                 msg = await channel.send(
-                    content=chunk, reference=reference, mention_author=mention_author, files=files
+                    content=chunk,
+                    reference=reference,
+                    mention_author=mention_author,
+                    files=files,
+                    allowed_mentions=NO_MENTIONS,
                 )
             elif file:
                 msg = await channel.send(
-                    content=chunk, reference=reference, mention_author=mention_author, file=file
+                    content=chunk,
+                    reference=reference,
+                    mention_author=mention_author,
+                    file=file,
+                    allowed_mentions=NO_MENTIONS,
                 )
             else:
                 msg = await channel.send(
-                    content=chunk, reference=reference, mention_author=mention_author
+                    content=chunk,
+                    reference=reference,
+                    mention_author=mention_author,
+                    allowed_mentions=NO_MENTIONS,
                 )
             sent_messages.append(msg)
         else:
-            msg = await channel.send(content=chunk)
+            msg = await channel.send(content=chunk, allowed_mentions=NO_MENTIONS)
             sent_messages.append(msg)
     return sent_messages
 
 
 async def send_status(channel, text):
     try:
-        return await channel.send(text)
+        return await channel.send(text, allowed_mentions=NO_MENTIONS)
     except Exception as e:
         print("send_status:", e)
         return None
@@ -1148,11 +1207,11 @@ async def reply_via_status(status_msg, channel, text) -> list[int]:
     Returns the IDs of the message(s) holding the reply."""
     if status_msg:
         try:
-            await status_msg.edit(content=text)
+            await status_msg.edit(content=text, allowed_mentions=NO_MENTIONS)
             return [status_msg.id]
         except Exception as e:
             print("reply_via_status edit failed:", e)
-    msg = await channel.send(text)  # send() returns a single Message, not a list
+    msg = await channel.send(text, allowed_mentions=NO_MENTIONS)
     return [msg.id]
 
 
@@ -1160,7 +1219,7 @@ async def edit_status(msg, text):
     if not msg:
         return
     try:
-        await msg.edit(content=text)
+        await msg.edit(content=text, allowed_mentions=NO_MENTIONS)
     except Exception as e:
         print("edit_status:", e)
 

@@ -19,6 +19,7 @@ from systems.ai.catalog import (
     catalog,
     is_model_healthy,
 )
+from systems.ai.prompts import wrap_untrusted_tool_output
 from systems.ai.usage import usage_tracker
 from systems.core import config
 
@@ -223,7 +224,9 @@ def sanitize_payload(payload: dict, caps: dict) -> dict:
             if not supports_tools:
                 if role == "tool":
                     tool_name = msg_copy.get("name", "tool")
-                    tool_content = msg_copy.get("content", "")
+                    tool_content = wrap_untrusted_tool_output(
+                        tool_name, str(msg_copy.get("content", ""))
+                    )
                     sanitized_messages.append(
                         {
                             "role": "user",
