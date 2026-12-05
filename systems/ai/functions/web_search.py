@@ -1,11 +1,12 @@
-# Urch/functions/web_search.py
-"""
-Search engine integration using DuckDuckGo (ddgs).
-Returns structured titles, URLs, and snippets.
-"""
+# systems/ai/functions/web_search.py
+"""DuckDuckGo (ddgs) web search tool with bounded result count and output size."""
 
 import asyncio
+
 from ddgs import DDGS
+
+MAX_SEARCH_RESULTS = 10
+MAX_SEARCH_OUTPUT_CHARS = 5500
 
 
 def _ddgs_search_sync(query: str, max_results: int = 3) -> list[dict]:
@@ -23,16 +24,18 @@ def _ddgs_search_sync(query: str, max_results: int = 3) -> list[dict]:
 
 
 async def web_search(query: str, max_results: int = 3) -> str:
-    """
-    Searches DuckDuckGo and returns formatted results containing title, URL,
-    and snippet for each match.
-    """
-    query = query.strip()
+    """Search DuckDuckGo and return formatted titles, URLs, and snippets."""
+    query = str(query or "").strip()
     if not query:
         return "Error: Empty search query provided."
 
     try:
-        raw_results = await asyncio.to_thread(_ddgs_search_sync, query, max_results)
+        clamped_results = max(1, min(MAX_SEARCH_RESULTS, int(max_results)))
+    except (ValueError, TypeError):
+        clamped_results = 3
+
+    try:
+        raw_results = await asyncio.to_thread(_ddgs_search_sync, query, clamped_results)
         if not raw_results:
             return f"No search results found for query: '{query}'."
 
@@ -43,6 +46,9 @@ async def web_search(query: str, max_results: int = 3) -> str:
             snippet = item.get("snippet", "").strip()
             formatted_entries.append(f"[{i}] {title}\nURL: {url}\nSnippet: {snippet}")
 
-        return "\n\n".join(formatted_entries)
+        combined = "\n\n".join(formatted_entries)
+        if len(combined) > MAX_SEARCH_OUTPUT_CHARS:
+            combined = combined[:MAX_SEARCH_OUTPUT_CHARS] + "\n… (truncated)"
+        return combined
     except Exception as e:
         return f"Error executing web search for '{query}': {str(e)}"

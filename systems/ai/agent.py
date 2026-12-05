@@ -1,5 +1,6 @@
 # Urch/agent.py
 
+import asyncio
 import json
 import time
 import uuid
@@ -13,10 +14,12 @@ from systems.ai.providers import FALLBACK_MODEL_KEY, MODELS, call_provider
 from systems.ai.usage import current_usage_user_id
 
 MAX_STEPS = 5
+MAX_LOOP_SECONDS = 55.0
 
 # Reading untrusted external content taints the turn and blocks public forum posting.
 TAINT_SOURCE_TOOLS = frozenset({"web_search", "fetch_webpage", "mcp_utilities"})
 TAINT_BLOCKED_TOOLS = frozenset({"forum_post"})
+READ_ONLY_TOOLS = frozenset({"web_search", "fetch_webpage", "mcp_utilities"})
 UNTRUSTED_OUTPUT_TOOLS = frozenset(
     {"web_search", "fetch_webpage", "mcp_utilities", "execute_code", "cloud_sandbox"}
 )
@@ -165,8 +168,35 @@ async def run_agent_loop(
         str(user_params["user_id"]) if user_params.get("user_id") is not None else None
     )
 
+    deadline = start_time + MAX_LOOP_SECONDS
+
+    async def _run_single_dispatch(fn_name: str, fn_args) -> str:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            return "Error: Agent turn time limit reached before executing this tool."
+        try:
+            tool_output, _ = await asyncio.wait_for(
+                dispatch_tool_call(fn_name, fn_args, context),
+                timeout=max(1.0, remaining),
+            )
+        except TimeoutError:
+            return (
+                f"Error: Tool '{fn_name}' timed out because the agent turn time limit was reached."
+            )
+        return (
+            wrap_untrusted_tool_output(fn_name, str(tool_output))
+            if fn_name in UNTRUSTED_OUTPUT_TOOLS
+            else str(tool_output)
+        )
+
     try:
         for step in range(MAX_STEPS):
+            if step > 0 and time.perf_counter() >= deadline:
+                print(
+                    f"[Agent] Wall-clock deadline ({MAX_LOOP_SECONDS}s) reached before step {step + 1}."
+                )
+                break
+
             try:
                 resp, used_id = await call_provider(chosen_key, payload)
                 model_used = used_id
@@ -174,6 +204,16 @@ async def run_agent_loop(
                 print(f"[Agent] Provider call failed at step {step + 1}: {e}")
                 final_text = f"⚠️ Inference error encountered: {str(e)}"
                 break
+
+            # Keep local tool-capability state aligned when call_provider falls back to another model.
+            if used_id != model_info["id"]:
+                fb_info = next((v for v in MODELS.values() if v.get("id") == used_id), None)
+                if fb_info is not None:
+                    model_info = fb_info
+                    if not fb_info.get("tools", False):
+                        supports_tools = False
+                        payload.pop("tools", None)
+                        payload.pop("tool_choice", None)
 
             choices = resp.get("choices", [])
             if not choices:
@@ -197,23 +237,65 @@ async def run_agent_loop(
                 terminated_normally = True
                 break
 
-            tool_names = [
-                tc.get("function", {}).get("name", "unknown")
-                for tc in tool_calls
-                if isinstance(tc, dict)
-            ]
+            valid_calls = [tc for tc in tool_calls if isinstance(tc, dict)]
+            tool_names = [tc.get("function", {}).get("name", "unknown") for tc in valid_calls]
             status_text = _format_status_for_tools(tool_names)
             await _safe_update_status(status_message, status_text)
 
-            for tc in tool_calls:
-                if not isinstance(tc, dict):
+            # Batch contiguous read-only calls concurrently while preserving exact taint ordering.
+            idx = 0
+            while idx < len(valid_calls):
+                tc = valid_calls[idx]
+                fn_info = tc.get("function", {})
+                fn_name = fn_info.get("name", "")
+
+                if fn_name in allowed_tool_names and fn_name in READ_ONLY_TOOLS:
+                    batch = []
+                    while idx < len(valid_calls):
+                        btc = valid_calls[idx]
+                        bfn = btc.get("function", {}).get("name", "")
+                        if bfn not in allowed_tool_names or bfn not in READ_ONLY_TOOLS:
+                            break
+                        batch.append(btc)
+                        idx += 1
+
+                    batch_tasks = []
+                    batch_meta = []
+                    for btc in batch:
+                        call_id = btc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
+                        bfn_info = btc.get("function", {})
+                        bfn_name = bfn_info.get("name", "")
+                        bfn_args = bfn_info.get("arguments", "{}")
+                        bfn_args_str = (
+                            json.dumps(bfn_args)
+                            if isinstance(bfn_args, dict)
+                            else str(bfn_args if bfn_args is not None else "{}")
+                        )
+                        print(
+                            f"[Agent] Step {step + 1} invoking tool: {bfn_name}({bfn_args_str[:100]}...)"
+                        )
+                        batch_meta.append((call_id, bfn_name))
+                        batch_tasks.append(_run_single_dispatch(bfn_name, bfn_args))
+
+                    batch_outputs = await asyncio.gather(*batch_tasks)
+                    for (call_id, bfn_name), tool_content in zip(
+                        batch_meta, batch_outputs, strict=True
+                    ):
+                        if bfn_name in TAINT_SOURCE_TOOLS:
+                            tainted_by.append(bfn_name)
+                            context["tainted"] = True
+                        payload["messages"].append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call_id,
+                                "name": bfn_name,
+                                "content": tool_content,
+                            }
+                        )
                     continue
 
                 call_id = tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"
-                fn_info = tc.get("function", {})
-                fn_name = fn_info.get("name", "")
                 fn_args = fn_info.get("arguments", "{}")
-
                 fn_args_str = (
                     json.dumps(fn_args)
                     if isinstance(fn_args, dict)
@@ -230,15 +312,10 @@ async def run_agent_loop(
                         "want a forum post created."
                     )
                 else:
-                    tool_output, _ = await dispatch_tool_call(fn_name, fn_args, context)
+                    tool_content = await _run_single_dispatch(fn_name, fn_args)
                     if fn_name in TAINT_SOURCE_TOOLS:
                         tainted_by.append(fn_name)
                         context["tainted"] = True
-                    tool_content = (
-                        wrap_untrusted_tool_output(fn_name, str(tool_output))
-                        if fn_name in UNTRUSTED_OUTPUT_TOOLS
-                        else str(tool_output)
-                    )
 
                 payload["messages"].append(
                     {
@@ -248,6 +325,7 @@ async def run_agent_loop(
                         "content": tool_content,
                     }
                 )
+                idx += 1
 
         if not terminated_normally and supports_tools and not final_text:
             await _safe_update_status(status_message, "* 📝 Responding")
