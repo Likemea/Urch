@@ -6,6 +6,7 @@ conversation history isolation/pruning, user params, and personas.
 
 import asyncio
 from unittest.mock import MagicMock
+
 import pytest
 
 from systems.game import utils
@@ -395,3 +396,35 @@ async def test_delete_active_persona_restores_default_params(fresh_db):
     assert new_params["active_persona"] == "Default"
     assert new_params["ai_persona"] == "Default AI"
     assert new_params["user_persona"] == "Default user"
+
+
+@pytest.mark.asyncio
+async def test_migrate_default_max_completion_tokens_one_time(fresh_db):
+    """Verify exact 1000 rows migrate once to 16384 while custom caps and later 1000 edits stay intact."""
+    # Reset migration marker to simulate upgrading an existing pre-migration database
+    async with fresh_db._lock:
+        await fresh_db.conn.execute(
+            "DELETE FROM bot_meta WHERE key = 'max_completion_tokens_16384_migrated'"
+        )
+        await fresh_db.conn.execute(
+            "INSERT INTO user_params (user_id, max_completion_tokens) VALUES (?, ?)",
+            ("legacy_default_user", 1000),
+        )
+        await fresh_db.conn.execute(
+            "INSERT INTO user_params (user_id, max_completion_tokens) VALUES (?, ?)",
+            ("custom_user", 512),
+        )
+        await fresh_db.conn.commit()
+
+    await fresh_db._migrate_default_max_completion_tokens()
+
+    migrated = await fresh_db.get_user_params("legacy_default_user")
+    custom = await fresh_db.get_user_params("custom_user")
+    assert migrated["max_completion_tokens"] == 16384
+    assert custom["max_completion_tokens"] == 512
+
+    # Explicitly setting 1000 after migration must NOT be overwritten on subsequent startups
+    await fresh_db.set_user_param("legacy_default_user", "max_completion_tokens", 1000)
+    await fresh_db._migrate_default_max_completion_tokens()
+    after_reinit = await fresh_db.get_user_params("legacy_default_user")
+    assert after_reinit["max_completion_tokens"] == 1000

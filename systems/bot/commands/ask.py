@@ -41,7 +41,7 @@ async def generate_response(prompt, user_id, *, user=None, channel=None, guild=N
     payload = {
         "messages": messages,
         "temperature": 1,
-        "max_completion_tokens": 1024,
+        "max_completion_tokens": 4096,
     }
 
     try:

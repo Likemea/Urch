@@ -52,7 +52,7 @@ DM_HISTORY_LIMIT = 16
 SERVER_HISTORY_LIMIT = 16
 
 DEFAULT_AI_PARAMS = {
-    "max_completion_tokens": 1000,
+    "max_completion_tokens": 16384,
     "temperature": 0.75,
     "top_p": 1,
     "model": "Auto",

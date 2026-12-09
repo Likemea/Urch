@@ -451,7 +451,7 @@ async def generate_response(
             "messages": messages,
             "temperature": user_params.get("temperature", 0.7),
             "top_p": user_params.get("top_p", 1),
-            "max_completion_tokens": user_params.get("max_completion_tokens", 1000),
+            "max_completion_tokens": user_params.get("max_completion_tokens", 16384),
         }
         is_regeneration = hasattr(message_obj, "author") and message_obj.author == bot.user
         return await handle_streaming_response(
@@ -779,7 +779,19 @@ async def on_message(message):
 
                 if response and "raw_response" in response:
                     raw = response["raw_response"]
+                    trace_footer = response.get("trace_footer") or ""
+                    rendered = (
+                        f"{raw.rstrip()}\n\n{trace_footer}"
+                        if (raw and trace_footer)
+                        else (raw or trace_footer)
+                    )
                     files_to_send = response.get("files", [])
+
+                    if response.get("stopped"):
+                        await reply_via_status(
+                            status_msg, message.channel, rendered or "⏹️ Stopped."
+                        )
+                        return
 
                     blocked = bool(response.get("blocked"))
                     if not blocked:
@@ -814,21 +826,28 @@ async def on_message(message):
                                 pass
                         sent_msgs = await send_long_message(
                             message.channel,
-                            content=raw,
+                            content=rendered,
                             reference=message,
                             mention_author=False,
                             files=files_to_send,
                         )
                         sent_ids = [m.id for m in sent_msgs]
                     else:
-                        chunks = split_message(raw)
+                        chunks = split_message(rendered)
                         if not chunks:
                             chunks = ["*(Empty response)*"]
                         try:
                             if status_msg:
-                                await status_msg.edit(
-                                    content=chunks[0], allowed_mentions=NO_MENTIONS
-                                )
+                                try:
+                                    await status_msg.edit(
+                                        content=chunks[0],
+                                        view=None,
+                                        allowed_mentions=NO_MENTIONS,
+                                    )
+                                except TypeError:
+                                    await status_msg.edit(
+                                        content=chunks[0], allowed_mentions=NO_MENTIONS
+                                    )
                                 sent_msgs = [status_msg]
                                 for chunk in chunks[1:]:
                                     extra_msg = await message.channel.send(
@@ -839,7 +858,7 @@ async def on_message(message):
                             else:
                                 sent_msgs = await send_long_message(
                                     message.channel,
-                                    content=raw,
+                                    content=rendered,
                                     reference=message,
                                     mention_author=False,
                                 )
@@ -847,7 +866,7 @@ async def on_message(message):
                         except Exception:
                             sent_msgs = await send_long_message(
                                 message.channel,
-                                content=raw,
+                                content=rendered,
                                 reference=message,
                                 mention_author=False,
                             )
@@ -1048,6 +1067,15 @@ async def on_raw_reaction_add(payload):
                         raw = response["raw_response"]
                         files_to_send = response.get("files", [])
 
+                        if response.get("stopped"):
+                            await message.edit(
+                                content=(new_content or "⏹️ Stopped.").strip(),
+                                attachments=[],
+                                view=None,
+                                allowed_mentions=NO_MENTIONS,
+                            )
+                            return
+
                         blocked = bool(response.get("blocked"))
                         if not blocked:
                             recent_context = context[-7:-1] if len(context) > 1 else []
@@ -1063,7 +1091,10 @@ async def on_raw_reaction_add(payload):
                         if blocked:
                             warning_text = "Sorry, something went wrong. Please try again."
                             await message.edit(
-                                content=warning_text, attachments=[], allowed_mentions=NO_MENTIONS
+                                content=warning_text,
+                                attachments=[],
+                                view=None,
+                                allowed_mentions=NO_MENTIONS,
                             )
                             await update_message_in_history(
                                 user_id_str,
@@ -1088,11 +1119,15 @@ async def on_raw_reaction_add(payload):
                                 await message.edit(
                                     content=chunks[0],
                                     attachments=files_to_send,
+                                    view=None,
                                     allowed_mentions=NO_MENTIONS,
                                 )
                             except Exception:
                                 await message.edit(
-                                    content=chunks[0], attachments=[], allowed_mentions=NO_MENTIONS
+                                    content=chunks[0],
+                                    attachments=[],
+                                    view=None,
+                                    allowed_mentions=NO_MENTIONS,
                                 )
                                 extra_file_msg = await message.channel.send(
                                     files=files_to_send,
@@ -1103,7 +1138,10 @@ async def on_raw_reaction_add(payload):
                                 sent_ids.append(extra_file_msg.id)
                         else:
                             await message.edit(
-                                content=chunks[0], attachments=[], allowed_mentions=NO_MENTIONS
+                                content=chunks[0],
+                                attachments=[],
+                                view=None,
+                                allowed_mentions=NO_MENTIONS,
                             )
 
                         for chunk in chunks[1:]:
@@ -1128,6 +1166,7 @@ async def on_raw_reaction_add(payload):
                         await message.edit(
                             content=f"⚠️ Regeneration failed: {response.get('error', 'Unknown')}",
                             attachments=[],
+                            view=None,
                             allowed_mentions=NO_MENTIONS,
                         )
                 else:
@@ -1217,7 +1256,10 @@ async def reply_via_status(status_msg, channel, text) -> list[int]:
     Returns the IDs of the message(s) holding the reply."""
     if status_msg:
         try:
-            await status_msg.edit(content=text, allowed_mentions=NO_MENTIONS)
+            try:
+                await status_msg.edit(content=text, view=None, allowed_mentions=NO_MENTIONS)
+            except TypeError:
+                await status_msg.edit(content=text, allowed_mentions=NO_MENTIONS)
             return [status_msg.id]
         except Exception as e:
             print("reply_via_status edit failed:", e)

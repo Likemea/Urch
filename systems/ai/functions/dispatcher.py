@@ -34,6 +34,10 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
     if not isinstance(args, dict):
         return "Error: Invalid JSON arguments provided. Expected an object.", None
 
+    # Strip UI-only step summary before dispatching to downstream tool implementations.
+    args = dict(args)
+    args.pop("summary", None)
+
     try:
         if tool_name == "web_search":
             query = args.get("query", "")
@@ -229,6 +233,7 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 user_id=context.get("user_id"),
                 feature=f"mcp_{server}",
                 attach_media=(tool_name == "mcp_media"),
+                turn_id=context.get("turn_id"),
             )
             if generated_files:
                 context.setdefault("files", []).extend(generated_files)
@@ -262,6 +267,7 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 timeout=timeout,
                 files=files_map if isinstance(files_map, dict) else None,
                 user_id=context.get("user_id"),
+                turn_id=context.get("turn_id"),
             )
             return output_text, None
 

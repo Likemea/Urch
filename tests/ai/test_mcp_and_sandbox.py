@@ -323,3 +323,102 @@ async def test_dispatcher_enforces_mcp_groups_and_safeguard():
         out_sb, _ = await dispatch_tool_call("cloud_sandbox", {"command": "rm -rf /"}, context)
         assert "blocked by safeguard policy" in out_sb.lower()
         mock_run.assert_not_called()
+
+
+def test_free_mcp_zero_cooldown_and_metered_turn_burst():
+    """Verify free MCP utilities allow parallel calls and metered tools allow within-turn bursts."""
+    from systems.ai.mcp_client import MCP_SERVERS
+
+    for sid, cfg in MCP_SERVERS.items():
+        if cfg["group"] == "utilities":
+            assert cfg["cooldown_s"] == 0.0, f"Free utility '{sid}' should have 0s cooldown"
+
+    guard = MeteredQuotaGuard(max_hourly_spend_usd=0.25)
+    t0 = 20_000.0
+
+    # Within the same turn_id, up to turn_burst=3 back-to-back calls succeed without tripping cooldown
+    for offset in (0.0, 1.0, 2.0):
+        ok, reason = guard.check_and_consume(
+            "sandbox:pollinations",
+            "u1",
+            cooldown_s=20.0,
+            user_hourly_limit=6,
+            global_hourly_limit=20,
+            is_metered=True,
+            now=t0 + offset,
+            turn_id="turn_A",
+            turn_burst=3,
+        )
+        assert ok is True, reason
+
+    # 4th immediate call in the same turn exceeds turn_burst and hits cooldown
+    ok4, reason4 = guard.check_and_consume(
+        "sandbox:pollinations",
+        "u1",
+        cooldown_s=20.0,
+        user_hourly_limit=6,
+        global_hourly_limit=20,
+        is_metered=True,
+        now=t0 + 3.0,
+        turn_id="turn_A",
+        turn_burst=3,
+    )
+    assert ok4 is False
+    assert "cooldown" in reason4.lower()
+
+    # A brand new turn_id immediately after still respects inter-turn cooldown
+    ok_new_turn, reason_new = guard.check_and_consume(
+        "sandbox:pollinations",
+        "u1",
+        cooldown_s=20.0,
+        user_hourly_limit=6,
+        global_hourly_limit=20,
+        is_metered=True,
+        now=t0 + 5.0,
+        turn_id="turn_B",
+        turn_burst=3,
+    )
+    assert ok_new_turn is False
+    assert "cooldown" in reason_new.lower()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_strips_summary_and_forwards_turn_id():
+    """Verify UI-only `summary` arg is stripped and `turn_id` is forwarded to MCP/cloud_sandbox."""
+    context = {"files": [], "user_id": "u1", "turn_id": "turn_xyz"}
+
+    with patch(
+        "systems.ai.functions.dispatcher.mcp_client.call_tool",
+        AsyncMock(return_value=("mcp ok", [])),
+    ) as mock_mcp:
+        out, _ = await dispatch_tool_call(
+            "mcp_utilities",
+            {
+                "server": "research",
+                "action": "call",
+                "tool": "wikipedia",
+                "arguments": {"q": "python"},
+                "summary": "Looking up Python on Wikipedia",
+            },
+            context,
+        )
+        assert out == "mcp ok"
+        assert mock_mcp.call_args.kwargs["turn_id"] == "turn_xyz"
+
+    with (
+        patch(
+            "systems.ai.functions.dispatcher.check_safeguard",
+            AsyncMock(return_value={"verdict": "safe"}),
+        ),
+        patch(
+            "systems.ai.functions.dispatcher.cloud_sandbox_manager.run",
+            AsyncMock(return_value="sbx ok"),
+        ) as mock_sbx,
+    ):
+        out_sb, _ = await dispatch_tool_call(
+            "cloud_sandbox",
+            {"command": "echo hi", "summary": "Testing sandbox"},
+            context,
+        )
+        assert out_sb == "sbx ok"
+        assert mock_sbx.call_args.kwargs["turn_id"] == "turn_xyz"

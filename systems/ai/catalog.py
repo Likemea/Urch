@@ -1101,6 +1101,7 @@ class ModelCatalog:
         self,
         exclude_key: str | None = None,
         require_vision: bool = False,
+        require_tools: bool = False,
     ) -> list[str]:
         """Return ordered healthy low-cost fallback keys for Pollinations/external failover."""
         preferred = [
@@ -1117,25 +1118,36 @@ class ModelCatalog:
         if exclude_key:
             seen.add(exclude_key)
 
-        for key in preferred:
-            if key in seen or key not in self.models:
-                continue
-            entry = self.models[key]
-            if require_vision and not entry.get("vision"):
-                continue
-            if is_model_healthy(entry):
-                chain.append(key)
-                seen.add(key)
-
-        if not chain:
-            for key, entry in self.models.items():
-                if key in seen:
+        def _collect(need_tools: bool) -> None:
+            for key in preferred:
+                if key in seen or key not in self.models:
                     continue
+                entry = self.models[key]
                 if require_vision and not entry.get("vision"):
+                    continue
+                if need_tools and not entry.get("tools"):
                     continue
                 if is_model_healthy(entry):
                     chain.append(key)
-                    break
+                    seen.add(key)
+
+            if not chain:
+                for key, entry in self.models.items():
+                    if key in seen:
+                        continue
+                    if require_vision and not entry.get("vision"):
+                        continue
+                    if need_tools and not entry.get("tools"):
+                        continue
+                    if is_model_healthy(entry):
+                        chain.append(key)
+                        seen.add(key)
+                        break
+
+        _collect(require_tools)
+        if not chain and require_tools:
+            # Degrade gracefully to non-tool fallbacks when no healthy tool-capable model exists.
+            _collect(False)
 
         if not chain and FALLBACK_MODEL_KEY in self.models:
             chain.append(FALLBACK_MODEL_KEY)

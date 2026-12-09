@@ -4,6 +4,11 @@ Central JSON schema registry conforming to the OpenAI function calling specifica
 Used by the agentic ReAct loop for tool-capable models.
 """
 
+_SUMMARY_PROPERTY = {
+    "type": "string",
+    "description": "Optional brief 2-6 word present-participle UI label for this step (e.g. 'Searching latest 2026 news', 'Plotting sales chart').",
+}
+
 AGENT_TOOLS = [
     {
         "type": "function",
@@ -22,6 +27,7 @@ AGENT_TOOLS = [
                         "description": "Maximum number of search results to return (default: 3, max: 10).",
                         "default": 3,
                     },
+                    "summary": _SUMMARY_PROPERTY,
                 },
                 "required": ["query"],
             },
@@ -38,7 +44,8 @@ AGENT_TOOLS = [
                     "url": {
                         "type": "string",
                         "description": "The target webpage URL (must start with http:// or https://).",
-                    }
+                    },
+                    "summary": _SUMMARY_PROPERTY,
                 },
                 "required": ["url"],
             },
@@ -55,7 +62,8 @@ AGENT_TOOLS = [
                     "code": {
                         "type": "string",
                         "description": "The complete, self-contained Python 3 script to execute.",
-                    }
+                    },
+                    "summary": _SUMMARY_PROPERTY,
                 },
                 "required": ["code"],
             },
@@ -96,6 +104,7 @@ AGENT_TOOLS = [
                         "description": "Speaker speed. Minimum 0.25, maximum 4.0, default 1.0.",
                         "default": 1.0,
                     },
+                    "summary": _SUMMARY_PROPERTY,
                 },
                 "required": ["media_type"],
             },
@@ -122,6 +131,7 @@ AGENT_TOOLS = [
                         "enum": ["problem", "suggestion"],
                         "description": "Optional category tag for the forum post ('problem' or 'suggestion').",
                     },
+                    "summary": _SUMMARY_PROPERTY,
                 },
                 "required": ["title", "description"],
             },
@@ -162,6 +172,7 @@ AGENT_TOOLS = [
                         "type": "object",
                         "description": "JSON arguments object for the target MCP tool.",
                     },
+                    "summary": _SUMMARY_PROPERTY,
                 },
                 "required": ["server", "action"],
             },
@@ -199,6 +210,7 @@ AGENT_TOOLS = [
                         "type": "object",
                         "description": "JSON arguments object for the media MCP tool.",
                     },
+                    "summary": _SUMMARY_PROPERTY,
                 },
                 "required": ["server", "action"],
             },
@@ -235,6 +247,7 @@ AGENT_TOOLS = [
                         "type": "object",
                         "description": "Optional map of file paths (under /home/user or /tmp) to UTF-8 text contents to write before running.",
                     },
+                    "summary": _SUMMARY_PROPERTY,
                 },
                 "required": ["command"],
             },

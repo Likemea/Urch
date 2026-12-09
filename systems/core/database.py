@@ -159,7 +159,7 @@ class Database:
         async with self.conn.execute("""
             CREATE TABLE IF NOT EXISTS user_params (
                 user_id TEXT PRIMARY KEY,
-                max_completion_tokens INTEGER DEFAULT 1000,
+                max_completion_tokens INTEGER DEFAULT 16384,
                 temperature REAL DEFAULT 0.75,
                 top_p REAL DEFAULT 1.0,
                 model TEXT DEFAULT 'Auto',
@@ -317,6 +317,7 @@ class Database:
         await self.conn.commit()
         await self._sanitize_glitched_potions()
         await self._migrate_v16_industrialization()
+        await self._migrate_default_max_completion_tokens()
         logger.info("Database initialized successfully")
 
     async def _commit_if_not_in_tx(self):
@@ -496,6 +497,34 @@ class Database:
                     )
         except Exception as e:
             logger.warning(f"Error during v1.6 industrialization migration: {e}")
+
+    async def _migrate_default_max_completion_tokens(self):
+        """One-time migration: raise untouched legacy 1000 token defaults to 16384."""
+        try:
+            async with self._lock:
+                async with self.conn.execute(
+                    "SELECT value FROM bot_meta WHERE key = 'max_completion_tokens_16384_migrated'"
+                ) as cur:
+                    if await cur.fetchone():
+                        return
+
+                async with self.transaction():
+                    async with self.conn.execute(
+                        "UPDATE user_params SET max_completion_tokens = 16384 "
+                        "WHERE max_completion_tokens = 1000"
+                    ) as cur:
+                        updated = cur.rowcount
+
+                    await self.conn.execute(
+                        "INSERT OR REPLACE INTO bot_meta (key, value) "
+                        "VALUES ('max_completion_tokens_16384_migrated', '1')"
+                    )
+                    if updated:
+                        logger.info(
+                            f"Migrated default max_completion_tokens (1000 -> 16384) for {updated} users."
+                        )
+        except Exception as e:
+            logger.warning(f"Error during max_completion_tokens migration: {e}")
 
     async def _check_conn(self):
         if not self.conn:
@@ -1194,7 +1223,7 @@ class Database:
 
     def _get_default_params(self) -> Dict[str, Any]:
         return {
-            "max_completion_tokens": 1000,
+            "max_completion_tokens": 16384,
             "temperature": 0.75,
             "top_p": 1.0,
             "model": "Auto",
@@ -1220,7 +1249,7 @@ class Database:
             """,
                 (
                     user_id,
-                    params.get("max_completion_tokens", 1000),
+                    params.get("max_completion_tokens", 16384),
                     params.get("temperature", 0.75),
                     params.get("top_p", 1.0),
                     params.get("model", "Auto"),

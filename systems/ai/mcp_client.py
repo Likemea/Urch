@@ -38,7 +38,7 @@ MCP_SERVERS: dict[str, dict[str, Any]] = {
         "access_tier": "free",
         "pricing": {},
         "description": "Timezones, cron schedules, Unicode, WCAG contrast, QR codes, hashes, currency rates, unit/base math.",
-        "cooldown_s": 1.0,
+        "cooldown_s": 0.0,
         "user_hourly_limit": 60,
         "global_hourly_limit": 400,
     },
@@ -48,7 +48,7 @@ MCP_SERVERS: dict[str, dict[str, Any]] = {
         "access_tier": "free",
         "pricing": {},
         "description": "Wikipedia, Wiktionary, Wikidata, RFCs, arXiv, PubMed, Crossref, OpenLibrary, World Bank.",
-        "cooldown_s": 1.0,
+        "cooldown_s": 0.0,
         "user_hourly_limit": 60,
         "global_hourly_limit": 400,
     },
@@ -58,7 +58,7 @@ MCP_SERVERS: dict[str, dict[str, Any]] = {
         "access_tier": "free",
         "pricing": {},
         "description": "npm/PyPI/Crates/Go/NuGet/Homebrew versions, OSV vulnerabilities, EOL dates, SPDX licenses, Hugging Face.",
-        "cooldown_s": 1.0,
+        "cooldown_s": 0.0,
         "user_hourly_limit": 60,
         "global_hourly_limit": 400,
     },
@@ -68,7 +68,7 @@ MCP_SERVERS: dict[str, dict[str, Any]] = {
         "access_tier": "free",
         "pricing": {},
         "description": "Hacker News, Lobsters, RSS/Atom feeds, Wayback snapshots, USGS earthquakes, weather alerts.",
-        "cooldown_s": 1.0,
+        "cooldown_s": 0.0,
         "user_hourly_limit": 60,
         "global_hourly_limit": 400,
     },
@@ -78,7 +78,7 @@ MCP_SERVERS: dict[str, dict[str, Any]] = {
         "access_tier": "free",
         "pricing": {},
         "description": "DNS lookups, HTTP header/redirect probes, CIDR/subnet math, ASN/domain/IP WHOIS & RDAP.",
-        "cooldown_s": 2.0,
+        "cooldown_s": 0.0,
         "user_hourly_limit": 40,
         "global_hourly_limit": 250,
     },
@@ -90,6 +90,7 @@ MCP_SERVERS: dict[str, dict[str, Any]] = {
         "pricing": {"runtimePerSecond": "0.000025"},
         "description": "Render Vega-Lite charts (renderChart), Mermaid diagrams (renderDiagram), and PNG tables (renderTable).",
         "cooldown_s": 10.0,
+        "turn_burst": 4,
         "user_hourly_limit": 8,
         "global_hourly_limit": 40,
     },
@@ -100,6 +101,7 @@ MCP_SERVERS: dict[str, dict[str, Any]] = {
         "pricing": {"runtimePerSecond": "0.00000778"},
         "description": "Probe (probeMedia) or trim/convert/compress/remix public HTTPS audio/video (runFfmpeg).",
         "cooldown_s": 15.0,
+        "turn_burst": 3,
         "user_hourly_limit": 5,
         "global_hourly_limit": 25,
     },
@@ -127,6 +129,8 @@ class MeteredQuotaGuard:
         self._user_events: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._global_events: dict[str, deque[float]] = defaultdict(deque)
         self._spend_events: deque[tuple[float, float]] = deque()
+        self._last_turn_id: dict[tuple[str, str], str] = {}
+        self._turn_counts: dict[tuple[str, str, str], tuple[float, int]] = {}
 
     def _prune(self, dq: deque[float], cutoff: float) -> None:
         while dq and dq[0] < cutoff:
@@ -136,6 +140,14 @@ class MeteredQuotaGuard:
         while self._spend_events and self._spend_events[0][0] < cutoff:
             self._spend_events.popleft()
         return sum(cost for _, cost in self._spend_events)
+
+    def _prune_turns(self, ts: float) -> None:
+        if len(self._turn_counts) < 64:
+            return
+        cutoff = ts - 600.0
+        stale = [k for k, (last_ts, _) in self._turn_counts.items() if last_ts < cutoff]
+        for k in stale:
+            del self._turn_counts[k]
 
     def check_and_consume(
         self,
@@ -147,11 +159,14 @@ class MeteredQuotaGuard:
         global_hourly_limit: int,
         is_metered: bool,
         now: float | None = None,
+        turn_id: str | None = None,
+        turn_burst: int = 1,
     ) -> tuple[bool, str]:
         """Atomically check anti-drain limits and consume one slot if allowed."""
         ts = now if now is not None else time.time()
         cutoff = ts - 3600.0
         uid = str(user_id or "anonymous")
+        self._prune_turns(ts)
 
         if is_metered:
             hourly_spend = self._prune_spend(cutoff)
@@ -169,13 +184,9 @@ class MeteredQuotaGuard:
                 f"Global hourly limit ({global_hourly_limit}/hr) for '{bucket_key}' reached. Try again later.",
             )
 
-        u_dq = self._user_events[(bucket_key, uid)]
+        u_key = (bucket_key, uid)
+        u_dq = self._user_events[u_key]
         self._prune(u_dq, cutoff)
-        if cooldown_s > 0 and u_dq:
-            elapsed = ts - u_dq[-1]
-            if elapsed < cooldown_s:
-                wait = cooldown_s - elapsed
-                return False, f"Cooldown active for '{bucket_key}'. Wait {wait:.1f}s."
 
         if len(u_dq) >= user_hourly_limit:
             return (
@@ -183,8 +194,29 @@ class MeteredQuotaGuard:
                 f"Your hourly limit ({user_hourly_limit}/hr) for '{bucket_key}' was reached.",
             )
 
+        t_key = (bucket_key, uid, turn_id) if turn_id else None
+        prev_turn_count = self._turn_counts[t_key][1] if t_key and t_key in self._turn_counts else 0
+        # Allow back-to-back retries/iterations within the same agent turn without tripping inter-turn cooldown.
+        within_turn_burst = (
+            bool(turn_id)
+            and turn_burst > 1
+            and self._last_turn_id.get(u_key) == turn_id
+            and prev_turn_count < turn_burst
+        )
+
+        if cooldown_s > 0 and u_dq and not within_turn_burst:
+            elapsed = ts - u_dq[-1]
+            if elapsed < cooldown_s:
+                wait = cooldown_s - elapsed
+                return False, f"Cooldown active for '{bucket_key}'. Wait {wait:.1f}s."
+
         u_dq.append(ts)
         g_dq.append(ts)
+        if turn_id and t_key is not None:
+            self._last_turn_id[u_key] = turn_id
+            self._turn_counts[t_key] = (ts, prev_turn_count + 1)
+        else:
+            self._last_turn_id.pop(u_key, None)
         return True, ""
 
     def record_spend(self, cost_usd: float, now: float | None = None) -> None:
@@ -410,6 +442,7 @@ class PollinationsMCPClient:
         timeout: int = 25,
         enforce_quota: bool = True,
         attach_media: bool = True,
+        turn_id: str | None = None,
     ) -> tuple[str, list[discord.File]]:
         """Invoke a tool on a Pollinations MCP server with anti-drain quotas and usage logging."""
         if server_id not in MCP_SERVERS:
@@ -429,6 +462,8 @@ class PollinationsMCPClient:
                 user_hourly_limit=int(cfg["user_hourly_limit"]),
                 global_hourly_limit=int(cfg["global_hourly_limit"]),
                 is_metered=is_metered,
+                turn_id=turn_id,
+                turn_burst=int(cfg.get("turn_burst", 1)),
             )
             if not allowed:
                 return f"Error: {reason}", []

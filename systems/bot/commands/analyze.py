@@ -57,7 +57,7 @@ async def generate_analysis(
     payload = {
         "messages": messages,
         "temperature": 0.7,
-        "max_completion_tokens": 1024,
+        "max_completion_tokens": 4096,
     }
 
     try:

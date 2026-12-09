@@ -174,3 +174,52 @@ async def test_call_provider_fails_over_immediately_on_402():
     assert len(calls) == 2
     assert calls[0] != calls[1]
     assert used_id == calls[1]
+
+
+@pytest.mark.asyncio
+async def test_call_provider_timeout_context_and_stage3_preserves_tools():
+    """Verify 90s default timeout, ContextVar clamping, and Stage 3 tool/token preservation."""
+    from systems.ai.providers import (
+        DEFAULT_MAX_COMPLETION_TOKENS,
+        DEFAULT_PROVIDER_TIMEOUT,
+        current_request_timeout,
+    )
+
+    assert DEFAULT_PROVIDER_TIMEOUT == 90.0
+    assert DEFAULT_MAX_COMPLETION_TOKENS == 16384
+
+    captured = []
+
+    async def fake_post(provider_key, payload, timeout=90.0, extra_headers=None, url_override=None):
+        captured.append((payload["model"], timeout, dict(payload)))
+        if len(captured) == 1:
+            raise ProviderClientError(402, "budget exceeded", error_code="KEY_BUDGET_EXCEEDED")
+        return {
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 5},
+        }
+
+    tools = [{"type": "function", "function": {"name": "web_search", "parameters": {}}}]
+    tok = current_request_timeout.set(42.5)
+    try:
+        with patch("systems.ai.providers._post", new=fake_post):
+            _, used_id = await call_provider(
+                "gpt-5.4-mini",
+                {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tools": tools,
+                    "tool_choice": "auto",
+                },
+            )
+    finally:
+        current_request_timeout.reset(tok)
+
+    assert len(captured) == 2
+    assert captured[0][1] == 42.5
+    fb_model, fb_timeout, fb_payload = captured[1]
+    assert fb_model == used_id
+    assert fb_timeout == 42.5
+    assert fb_payload["tools"] == tools
+    assert fb_payload["tool_choice"] == "auto"
+    assert fb_payload["max_completion_tokens"] == 16384
+    assert fb_payload.get("top_p", 1.0) == 1.0

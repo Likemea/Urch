@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextvars import ContextVar
 from typing import Any
 
 import aiohttp
@@ -22,6 +23,14 @@ from systems.ai.catalog import (
 from systems.ai.prompts import wrap_untrusted_tool_output
 from systems.ai.usage import usage_tracker
 from systems.core import config
+
+DEFAULT_PROVIDER_TIMEOUT = 90.0
+DEFAULT_MAX_COMPLETION_TOKENS = 16384
+
+# Async-task-scoped timeout so agent loops clamp HTTP waits without breaking 2-arg call_provider mocks.
+current_request_timeout: ContextVar[float | None] = ContextVar(
+    "current_request_timeout", default=None
+)
 
 
 class ProviderClientError(Exception):
@@ -282,7 +291,7 @@ async def refresh_catalog(timeout: int = 15) -> bool:
 async def _post(
     provider_key: str,
     payload: dict,
-    timeout: int = 20,
+    timeout: float = DEFAULT_PROVIDER_TIMEOUT,
     extra_headers: dict[str, str] | None = None,
     url_override: str | None = None,
 ):
@@ -316,6 +325,7 @@ async def call_provider(
     *,
     feature: str = "chat",
     user_id: str | None = None,
+    timeout: float | None = None,
 ) -> tuple:
     """
     Call the provider for `model_key` with health-aware retry and fallback logic:
@@ -328,7 +338,18 @@ async def call_provider(
     model_info = MODELS.get(resolved_key, MODELS[FALLBACK_MODEL_KEY])
     provider_key = model_info["provider"]
     has_images = _payload_has_images(payload)
+    has_tools = bool(payload.get("tools"))
     start_ts = time.perf_counter()
+
+    ctx_timeout = current_request_timeout.get()
+    req_timeout = max(
+        5.0,
+        float(
+            timeout
+            if timeout is not None
+            else (ctx_timeout if ctx_timeout is not None else DEFAULT_PROVIDER_TIMEOUT)
+        ),
+    )
 
     skip_primary = not is_model_healthy(model_info)
     skip_stage2 = False
@@ -341,8 +362,9 @@ async def call_provider(
 
         # Stage 1 - normal
         for attempt in range(retries):
+            attempt_start = time.perf_counter()
             try:
-                resp = await _post(provider_key, clean)
+                resp = await _post(provider_key, clean, timeout=req_timeout)
                 pt, ct, cached = _extract_usage_tokens(resp)
                 await usage_tracker.record(
                     feature=feature,
@@ -376,6 +398,13 @@ async def call_provider(
                     f"[Provider] Attempt {attempt + 1}/{retries} failed "
                     f"for {model_info['id']} ({provider_key}): {e}"
                 )
+                if (
+                    isinstance(e, (TimeoutError, asyncio.TimeoutError))
+                    and (time.perf_counter() - attempt_start) >= req_timeout * 0.8
+                ):
+                    # Avoid burning another full timeout window on an already-hung upstream model.
+                    skip_stage2 = True
+                    break
                 if attempt < retries - 1:
                     await asyncio.sleep(2 + attempt * 2)
                 else:
@@ -389,7 +418,7 @@ async def call_provider(
                 stripped_payload.pop(k, None)
             clean_stripped = sanitize_payload(stripped_payload, model_info)
             try:
-                resp = await _post(provider_key, clean_stripped)
+                resp = await _post(provider_key, clean_stripped, timeout=req_timeout)
                 pt, ct, cached = _extract_usage_tokens(resp)
                 await usage_tracker.record(
                     feature=feature,
@@ -414,8 +443,9 @@ async def call_provider(
 
     # Stage 3 - health-ordered fallback chain
     fallback_keys = catalog.get_fallback_chain(
-        exclude_key=resolved_key if not skip_primary else resolved_key,
+        exclude_key=resolved_key,
         require_vision=has_images,
+        require_tools=has_tools,
     )
     if not fallback_keys:
         fallback_keys = [FALLBACK_MODEL_KEY]
@@ -424,17 +454,21 @@ async def call_provider(
     for fb_key in fallback_keys[:2]:
         fallback = MODELS[fb_key]
         print(f"⚠️ All stages failed. Falling back to {fallback['id']}")
-        fallback_payload = sanitize_payload(
-            {
-                "messages": payload.get("messages", []),
-                "temperature": 0.7,
-                "top_p": 0.4,
-                "max_completion_tokens": 1000,
-            },
-            fallback,
-        )
+        raw_fallback: dict[str, Any] = {
+            "messages": payload.get("messages", []),
+            "temperature": payload.get("temperature", 0.7),
+            "top_p": payload.get("top_p", 1.0),
+            "max_completion_tokens": payload.get(
+                "max_completion_tokens", DEFAULT_MAX_COMPLETION_TOKENS
+            ),
+        }
+        if has_tools and fallback.get("tools"):
+            raw_fallback["tools"] = payload["tools"]
+            if "tool_choice" in payload:
+                raw_fallback["tool_choice"] = payload["tool_choice"]
+        fallback_payload = sanitize_payload(raw_fallback, fallback)
         try:
-            resp = await _post(fallback["provider"], fallback_payload)
+            resp = await _post(fallback["provider"], fallback_payload, timeout=req_timeout)
             pt, ct, cached = _extract_usage_tokens(resp)
             await usage_tracker.record(
                 feature=feature,
@@ -611,7 +645,7 @@ async def call_provider_stream(
                     cfg["url"],
                     headers=headers,
                     json=clean,
-                    timeout=aiohttp.ClientTimeout(total=60),
+                    timeout=aiohttp.ClientTimeout(total=DEFAULT_PROVIDER_TIMEOUT),
                 ) as resp:
                     if 400 <= resp.status < 500:
                         body = await resp.text()
@@ -666,7 +700,7 @@ async def call_provider_stream(
                     cfg["url"],
                     headers=headers,
                     json=clean_stripped,
-                    timeout=aiohttp.ClientTimeout(total=60),
+                    timeout=aiohttp.ClientTimeout(total=DEFAULT_PROVIDER_TIMEOUT),
                 ) as resp:
                     if 400 <= resp.status < 500:
                         body = await resp.text()
@@ -707,9 +741,11 @@ async def call_provider_stream(
         fallback_payload = sanitize_payload(
             {
                 "messages": payload.get("messages", []),
-                "temperature": 0.7,
-                "top_p": 0.4,
-                "max_completion_tokens": 1000,
+                "temperature": payload.get("temperature", 0.7),
+                "top_p": payload.get("top_p", 1.0),
+                "max_completion_tokens": payload.get(
+                    "max_completion_tokens", DEFAULT_MAX_COMPLETION_TOKENS
+                ),
             },
             fallback,
         )
@@ -724,7 +760,7 @@ async def call_provider_stream(
             f_cfg["url"],
             headers=f_headers,
             json=fallback_payload,
-            timeout=aiohttp.ClientTimeout(total=60),
+            timeout=aiohttp.ClientTimeout(total=DEFAULT_PROVIDER_TIMEOUT),
         ) as resp:
             resp.raise_for_status()
             async for chunk in consume_stream(resp):

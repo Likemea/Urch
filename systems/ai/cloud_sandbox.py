@@ -31,6 +31,7 @@ ALLOWED_SANDBOX_TEMPLATES: dict[str, dict[str, Any]] = {
         "disp": "Pollinations (2 vCPU, 2 GB)",
         "runtimePerSecond": 2 * 3.5e-6 + 2 * 1.125e-6,  # $0.00000925/s
         "cooldown_s": 20.0,
+        "turn_burst": 4,
         "user_hourly_limit": 6,
         "global_hourly_limit": 20,
     },
@@ -38,6 +39,7 @@ ALLOWED_SANDBOX_TEMPLATES: dict[str, dict[str, Any]] = {
         "disp": "Pollinations Large (4 vCPU, 8 GB)",
         "runtimePerSecond": 4 * 3.5e-6 + 8 * 1.125e-6,  # $0.000023/s
         "cooldown_s": 30.0,
+        "turn_burst": 2,
         "user_hourly_limit": 3,
         "global_hourly_limit": 8,
     },
@@ -187,6 +189,7 @@ class CloudSandboxManager:
         timeout: int = MAX_SANDBOX_TIMEOUT_SECONDS,
         files: dict[str, str] | None = None,
         user_id: str | None = None,
+        turn_id: str | None = None,
     ) -> str:
         """Execute a shell command in an allowlisted Pollinations sandbox, then pause it."""
         if not self.enabled or not mcp_client.enabled:
@@ -224,6 +227,8 @@ class CloudSandboxManager:
             user_hourly_limit=int(tpl_cfg["user_hourly_limit"]),
             global_hourly_limit=int(tpl_cfg["global_hourly_limit"]),
             is_metered=True,
+            turn_id=turn_id,
+            turn_burst=int(tpl_cfg.get("turn_burst", 1)),
         )
         if not allowed:
             return f"Error: {reason}"

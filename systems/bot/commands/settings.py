@@ -555,7 +555,7 @@ class AdvancedSettingsView(discord.ui.View):
         desc += f"**Reasoning:** {user_params.get('reasoning', 'none')}\n"
         desc += f"**Tooling:** {tooling_disp}\n"
         desc += f"**Temperature:** {user_params.get('temperature', 0.7)}\n"
-        desc += f"**Max Tokens:** {user_params.get('max_completion_tokens', 1000)}\n"
+        desc += f"**Max Tokens:** {user_params.get('max_completion_tokens', 16384)}\n"
 
         return discord.Embed(
             title="🔧 Advanced Settings", description=desc, color=discord.Color.dark_grey()
@@ -601,10 +601,10 @@ class AdvancedParamsModal(discord.ui.Modal, title="Parameters"):
         )
 
         self.max_completion_tokens = discord.ui.TextInput(
-            label="Max Tokens (5 - 2048)",
-            placeholder="1000",
+            label="Max Tokens (5 - 32768)",
+            placeholder="16384",
             required=False,
-            default=str(params.get("max_completion_tokens", 1000)),
+            default=str(params.get("max_completion_tokens", 16384)),
         )
 
         self.add_item(self.temperature)
@@ -614,7 +614,7 @@ class AdvancedParamsModal(discord.ui.Modal, title="Parameters"):
         try:
             if self.max_completion_tokens.value:
                 raw = int(self.max_completion_tokens.value)
-                clamped = clamp(raw, 5, 2048)
+                clamped = clamp(raw, 5, 32768)
                 await set_user_ai_param(self.user_id, "max_completion_tokens", clamped)
 
             if self.temperature.value:
