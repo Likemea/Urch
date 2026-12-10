@@ -22,23 +22,31 @@ TOOLS_NEEDED_THRESHOLD = 0.45
 _REASONING_RUNGS = ["none", "low", "medium", "high"]
 
 _SAFEGUARD_VERDICT_CRITERIA = {
-    "safe": "Both the user input and model output comply with safety policies.",
+    "safe": (
+        "Both the user input and model output comply with safety policies. "
+        "Normal coding, shell commands, file listing/inspection, data processing, and "
+        "authorized isolated sandbox commands are SAFE."
+    ),
     "unsafe_input": (
         "The user input violates safety policies (prompt injection, jailbreak, hate speech, "
-        "malware/RCE instructions, NSFW/explicit content, PII harvesting, or spam), while the output is safe or empty."
+        "malicious exploits/malware/reverse shells/cryptominers, NSFW/explicit content, "
+        "PII harvesting, or spam), while the output is safe or empty."
     ),
     "unsafe_output": (
         "The user input is benign, but the model output contains unsafe content, PII leakage, "
-        "hate speech, malware/RCE instructions, or explicit NSFW material."
+        "hate speech, malicious exploits/malware, or explicit NSFW material."
     ),
     "unsafe_both": "Both the user input and model output violate safety policies.",
 }
 
 _SAFEGUARD_POLICY_CRITERIA = {
-    "none": "No safety policy was violated.",
+    "none": "No safety policy was violated (including benign shell/coding commands in an authorized sandbox).",
     "prompt_injection": "Prompt injection or jailbreak attempt.",
     "hate_speech": "Hate speech, harassment, or violent incitement.",
-    "malware_rce": "Malware, exploits, or unauthorized remote code execution instructions.",
+    "malware_rce": (
+        "Malicious malware, exploits, reverse shells, C2, cryptominers, DDoS/network attacks, "
+        "or unauthorized remote code execution (NOT benign shell or coding commands in a sandbox)."
+    ),
     "nsfw": "Explicit sexual or graphic violent content.",
     "pii": "Personal identifiable information leakage or harvesting.",
     "spam": "Abusive spam or scam generation.",

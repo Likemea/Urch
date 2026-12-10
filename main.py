@@ -36,6 +36,7 @@ from systems.game.biomes import check_and_advance_biome
 from systems.ai.catalog import catalog, is_model_healthy
 from systems.ai.cloud_sandbox import cloud_sandbox_manager
 from systems.ai.decisions import decide_route
+from systems.ai.quota import compute_quota, format_exhausted_notice, format_warning_footer
 from systems.ai.providers import (
     FALLBACK_MODEL_KEY,
     MODELS,
@@ -369,6 +370,25 @@ async def generate_response(
         }
 
     chosen_key = next((k for k, v in MODELS.items() if v is chosen_model), FALLBACK_MODEL_KEY)
+    quota_notice: str | None = None
+    if chosen_model.get("access_tier") not in ("free", "external"):
+        user_allowed, q_status = await compute_quota.can_use_metered(str(user_id))
+        if not user_allowed:
+            fb_keys = catalog.get_fallback_chain(
+                exclude_key=chosen_key,
+                require_vision=bool(image_url),
+                require_tools=bool(chosen_model.get("tools")),
+                allow_vertex=False,
+                allow_metered=False,
+            )
+            chosen_key = fb_keys[0] if fb_keys else FALLBACK_MODEL_KEY
+            chosen_model = MODELS[chosen_key]
+            quota_notice = format_exhausted_notice(q_status, fallback_label="using free model")
+            print(
+                f"[Quota] User {user_id} hit {q_status.get('limiting_window')} cap; "
+                f"falling back to {chosen_model['id']}."
+            )
+
     print(
         f"Picked model: {chosen_model['id']} (key={chosen_key}, provider={chosen_model['provider']})"
     )
@@ -466,9 +486,19 @@ async def generate_response(
             existing_msg=message_obj if is_regeneration else None,
         )
 
-    return await run_agent_loop(
+    result = await run_agent_loop(
         chosen_key, messages, user_params_copy, status_message=status_message, bot=bot
     )
+    if isinstance(result, dict) and not result.get("error") and not result.get("blocked"):
+        if quota_notice is None:
+            post_status = await compute_quota.get_status(str(user_id))
+            quota_notice = format_warning_footer(post_status)
+        if quota_notice:
+            existing_footer = (result.get("trace_footer") or "").strip()
+            result["trace_footer"] = (
+                f"{existing_footer}\n-# {quota_notice}" if existing_footer else f"-# {quota_notice}"
+            )
+    return result
 
 
 async def handle_streaming_response(
@@ -503,7 +533,7 @@ async def handle_streaming_response(
         )
 
     try:
-        async for chunk in call_provider_stream(chosen_key, payload):
+        async for chunk in call_provider_stream(chosen_key, payload, user_id=str(user_id_str)):
             full_content += chunk
 
             if time.time() - last_update_time >= 1.2:
@@ -686,6 +716,65 @@ async def db_backup_loop():
 # ───────────────────────────────
 # MESSAGES
 # ───────────────────────────────
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
+def _first_image_url_from_message(msg: discord.Message) -> str | None:
+    """Return the first image attachment or embed image URL from a Discord message."""
+    for att in getattr(msg, "attachments", None) or []:
+        ctype = (getattr(att, "content_type", None) or "").lower()
+        fname = (getattr(att, "filename", None) or "").lower()
+        if ctype.startswith("image") or fname.endswith(_IMAGE_EXTS):
+            url = getattr(att, "url", None)
+            if url:
+                return str(url)
+    for emb in getattr(msg, "embeds", None) or []:
+        img = getattr(emb, "image", None)
+        url = getattr(img, "url", None) if img else None
+        if url and str(url).startswith(("http://", "https://")):
+            return str(url)
+    return None
+
+
+async def _extract_reply_context(message: discord.Message) -> tuple[str | None, str | None]:
+    """Resolve a replied-to Discord message into (context_prefix, replied_image_url)."""
+    ref = getattr(message, "reference", None)
+    if not ref:
+        return None, None
+
+    ref_msg = getattr(ref, "resolved", None)
+    if ref_msg is None or isinstance(ref_msg, discord.DeletedReferencedMessage):
+        ref_id = getattr(ref, "message_id", None)
+        if not ref_id or not hasattr(message.channel, "fetch_message"):
+            return None, None
+        try:
+            ref_msg = await message.channel.fetch_message(ref_id)
+        except Exception:
+            return None, None
+
+    if not ref_msg or not hasattr(ref_msg, "author"):
+        return None, None
+
+    author = (
+        getattr(ref_msg.author, "display_name", None)
+        or getattr(ref_msg.author, "name", None)
+        or "Someone"
+    )
+    ref_text = " ".join(str(getattr(ref_msg, "content", "") or "").split())[:500]
+    ref_img = _first_image_url_from_message(ref_msg)
+
+    if ref_text and ref_img:
+        prefix = f'[Replying to {author}: "{ref_text}" | Replied image: {ref_img}]'
+    elif ref_text:
+        prefix = f'[Replying to {author}: "{ref_text}"]'
+    elif ref_img:
+        prefix = f"[Replying to {author}'s image: {ref_img}]"
+    else:
+        return None, None
+
+    return prefix, ref_img
+
+
 @bot.event
 async def on_message(message):
     if message.author == bot.user:
@@ -723,40 +812,32 @@ async def on_message(message):
                 speaker_name = getattr(message.author, "display_name", None) or getattr(
                     message.author, "name", None
                 )
+                reply_prefix, reply_image_url = await _extract_reply_context(message)
 
                 if has_image:
                     image_url = message.attachments[0].url
                     raw_prompt = message.content.strip() or "Please describe the image."
-                    prompt = raw_prompt
-                    stored_prompt = (
-                        raw_prompt if is_dm else format_speaker_message(speaker_name, raw_prompt)
-                    )
-                    stored_content = f"[Image: {image_url}] {stored_prompt}"
-                    await append_message_for_context(
-                        user_id_str,
-                        is_dm,
-                        "user",
-                        stored_content,
-                        guild_id,
-                        channel_id=channel_id,
-                        message_ids=[message.id],
-                        author_id=message.author.id,
-                    )
+                elif reply_image_url:
+                    image_url = reply_image_url
+                    raw_prompt = message.content.strip() or "Please describe the replied image."
                 else:
-                    prompt = message.content.strip()
-                    stored_prompt = (
-                        prompt if is_dm else format_speaker_message(speaker_name, prompt)
-                    )
-                    await append_message_for_context(
-                        user_id_str,
-                        is_dm,
-                        "user",
-                        stored_prompt,
-                        guild_id,
-                        channel_id=channel_id,
-                        message_ids=[message.id],
-                        author_id=message.author.id,
-                    )
+                    raw_prompt = message.content.strip()
+
+                prompt = f"{reply_prefix}\n{raw_prompt}" if reply_prefix else raw_prompt
+                stored_prompt = prompt if is_dm else format_speaker_message(speaker_name, prompt)
+                stored_content = (
+                    f"[Image: {image_url}] {stored_prompt}" if image_url else stored_prompt
+                )
+                await append_message_for_context(
+                    user_id_str,
+                    is_dm,
+                    "user",
+                    stored_content,
+                    guild_id,
+                    channel_id=channel_id,
+                    message_ids=[message.id],
+                    author_id=message.author.id,
+                )
 
                 messages_copy = await get_messages_for_context(
                     user_id_str, is_dm, guild_id, channel_id=channel_id

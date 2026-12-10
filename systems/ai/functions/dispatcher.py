@@ -7,6 +7,7 @@ Manages argument parsing, execution safety, and delivery queue attachments.
 import json
 from typing import Any
 
+from systems.ai.catalog import DEFAULT_IMAGE_MODEL, catalog
 from systems.ai.cloud_sandbox import cloud_sandbox_manager
 from systems.ai.functions.audio_gen import generate_audio
 from systems.ai.functions.code_interpreter import run_sandboxed_python
@@ -15,6 +16,7 @@ from systems.ai.functions.image_gen import generate_image
 from systems.ai.functions.web_fetch import fetch_webpage
 from systems.ai.functions.web_search import web_search
 from systems.ai.mcp_client import MCP_SERVERS, mcp_client
+from systems.ai.quota import compute_quota, format_exhausted_notice
 from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
 
 
@@ -132,17 +134,37 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                         None,
                     )
 
-                model = args.get("model", "zimage")
+                source_image = args.get("image_url") or args.get("image")
+                raw_model = args.get("model")
+                if raw_model:
+                    model = raw_model
+                elif source_image:
+                    model = "nano-banana-2.1"
+                else:
+                    model = DEFAULT_IMAGE_MODEL
+
+                quota_fallback_note = ""
+                img_entry = catalog.resolve_image_entry(model)
+                if img_entry.get("access_tier") not in ("free", "external"):
+                    allowed_q, q_status = await compute_quota.can_use_metered(
+                        context.get("user_id")
+                    )
+                    if not allowed_q:
+                        model = DEFAULT_IMAGE_MODEL
+                        quota_fallback_note = f" ({format_exhausted_notice(q_status, fallback_label='used free model')})"
+
                 discord_file = await generate_image(
                     prompt=prompt,
                     model=model,
+                    image=source_image,
+                    aspect_ratio=args.get("aspect_ratio"),
                     user_id=context.get("user_id"),
                     feature="agent_image",
                 )
                 if discord_file:
                     context.setdefault("files", []).append(discord_file)
                     output_text = (
-                        f"Successfully generated '{prompt}' using '{model}'."
+                        f"Successfully generated '{prompt}' using '{model}'{quota_fallback_note}."
                         f"The image has been attached to the delivery queue."
                     )
                     return output_text, discord_file
@@ -249,7 +271,11 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
             safeguard_func = (
                 getattr(bot, "check_safeguard", check_safeguard) if bot else check_safeguard
             )
-            eval_text = command
+            eval_text = (
+                "[Authorized isolated ephemeral cloud sandbox command — evaluate only for malware, "
+                "exploits, reverse shells, cryptominers, network attacks, or abuse]\n"
+                f"{command}"
+            )
             if isinstance(files_map, dict) and files_map:
                 eval_text += "\n" + json.dumps(files_map)[:1000]
             sg = await evaluate_safeguard(safeguard_func, [], eval_text, "", fail_closed=True)

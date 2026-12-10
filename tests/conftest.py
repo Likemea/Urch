@@ -21,6 +21,11 @@ def _install_config_stub():
     cfg.GROQ_API_KEY = "test_groq_key"
     cfg.POLLINATIONS_API_KEY = "test_pollinations_key"
     cfg.GOOGLE_API_KEY = "test_google_key"
+    cfg.VERTEX_PROJECT_ID = "test-gcp-project"
+    cfg.VERTEX_LOCATION = "global"
+    cfg.VERTEX_MONTHLY_CAP_USD = 5.0
+    cfg.QUOTA_5H_CAP_USD = 0.10
+    cfg.QUOTA_7D_CAP_USD = 0.30
     sys.modules["systems.core.config"] = cfg
     systems.core.config = cfg
 
@@ -44,6 +49,8 @@ async def fresh_db(tmp_path, monkeypatch):
 
     # Also patch command modules that imported `db` at top-level if already loaded
     for mod_name in (
+        "systems.ai.usage",
+        "systems.ai.quota",
         "systems.bot.commands.alchemy",
         "systems.bot.commands.leaderboard",
         "systems.bot.commands.pit",
@@ -57,6 +64,13 @@ async def fresh_db(tmp_path, monkeypatch):
         mod = sys.modules.get(mod_name)
         if mod is not None and hasattr(mod, "db"):
             monkeypatch.setattr(mod, "db", test_db, raising=False)
+
+    quota_mod = sys.modules.get("systems.ai.quota")
+    if quota_mod is not None and hasattr(quota_mod, "compute_quota"):
+        quota_mod.compute_quota.clear_cache()
+        quota_mod.compute_quota.enabled = True
+        quota_mod.compute_quota.owner_bypass = True
+        quota_mod.compute_quota.set_caps(cap_5h_usd=0.10, cap_7d_usd=0.30)
 
     try:
         yield test_db

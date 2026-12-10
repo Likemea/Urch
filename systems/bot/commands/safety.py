@@ -9,6 +9,7 @@ from systems.ai.catalog import catalog
 from systems.ai.cloud_sandbox import cloud_sandbox_manager
 from systems.ai.mcp_client import MCP_SERVERS, mcp_client
 from systems.ai.providers import get_session, refresh_catalog
+from systems.ai.quota import compute_quota, format_quota_lines
 from systems.ai.usage import fetch_pollinations_account_status, usage_tracker
 from systems.core.database import db
 
@@ -82,6 +83,11 @@ class SafetyDashboard(discord.ui.View):
         desc += f"**Dynamic Multiplier:** ×{multiplier}\n"
         desc += f"**Conversation DB Rows:** {db_rows}\n"
         desc += f"**Kill Switch:** {'🔴 ACTIVE' if kill else '🟢 Off'}\n"
+        quota_state = "🟢 On" if compute_quota.enabled else "🔴 Off"
+        desc += (
+            f"**Compute Quota:** {quota_state} "
+            f"(`${compute_quota.cap_5h_usd:.2f}`/5h • `${compute_quota.cap_7d_usd:.2f}`/7d)\n"
+        )
         desc += f"**Guilds:** {len(self.bot.guilds)}"
 
         embed = discord.Embed(
@@ -99,7 +105,7 @@ class SafetyDashboard(discord.ui.View):
     @discord.ui.button(label="Rate Limits", style=discord.ButtonStyle.primary, emoji="⏱", row=0)
     async def rate_limits_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         view = RateLimitPanel(self.bot, self)
-        embed = view.build_embed()
+        embed = await view.build_embed()
         await interaction.response.edit_message(embed=embed, view=view)
 
     @discord.ui.button(label="Database", style=discord.ButtonStyle.primary, emoji="🗄️", row=0)
@@ -162,12 +168,12 @@ class RateLimitPanel(discord.ui.View):
     def _get_rl(self):
         return getattr(self.bot, "rate_limiter", None)
 
-    def build_embed(self) -> discord.Embed:
+    async def build_embed(self) -> discord.Embed:
         rl = self._get_rl()
         stats = rl.get_stats() if rl else {}
         tiers = stats.get("tier_limits", {})
 
-        desc = f"**Status:** {'🟢 Enabled' if stats.get('enabled') else '🔴 Disabled'}\n"
+        desc = f"**Burst Limiter:** {'🟢 Enabled' if stats.get('enabled') else '🔴 Disabled'}\n"
         desc += f"**Dynamic Scaling:** {'🟢 On' if stats.get('dynamic_enabled') else '🔴 Off'}\n"
         desc += f"**Current Multiplier:** ×{stats.get('dynamic_multiplier', 1.0)}\n\n"
 
@@ -176,8 +182,18 @@ class RateLimitPanel(discord.ui.View):
             desc += f"{emoji} **{tier_name.title()}**: {limits['rps']} RPS / {limits['rpm']} RPM\n"
 
         embed = discord.Embed(
-            title="⏱ Rate Limit Configuration", description=desc, color=discord.Color.blue()
+            title="⏱ Rate Limits & Compute Quota", description=desc, color=discord.Color.blue()
         )
+
+        owner_status = await compute_quota.get_status(str(OWNER_ID))
+        quota_header = (
+            f"**Status:** {'🟢 Enabled' if compute_quota.enabled else '🔴 Disabled'} | "
+            f"**Owner Bypass:** {'🟢 On' if compute_quota.owner_bypass else '🔴 Off'}\n"
+            f"**Caps:** `${compute_quota.cap_5h_usd:.2f}` / 5h • "
+            f"`${compute_quota.cap_7d_usd:.2f}` / 7d\n"
+            f"{format_quota_lines(owner_status, show_usd=True)}"
+        )
+        embed.add_field(name="Compute Quota (Owner View)", value=quota_header, inline=False)
         return embed
 
     @discord.ui.button(label="Edit Light", style=discord.ButtonStyle.secondary, emoji="⚡", row=0)
@@ -209,13 +225,102 @@ class RateLimitPanel(discord.ui.View):
         rl = self._get_rl()
         if rl:
             rl.dynamic_enabled = not rl.dynamic_enabled
-        embed = self.build_embed()
+        embed = await self.build_embed()
         await interaction.response.edit_message(embed=embed, view=self)
 
-    @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, emoji="↩", row=1)
+    @discord.ui.button(label="Edit Caps", style=discord.ButtonStyle.primary, emoji="💳", row=1)
+    async def edit_caps_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(
+            QuotaCapsModal(compute_quota.cap_5h_usd, compute_quota.cap_7d_usd, self)
+        )
+
+    @discord.ui.button(label="Owner Bypass", style=discord.ButtonStyle.secondary, emoji="👑", row=1)
+    async def toggle_owner_bypass(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        compute_quota.owner_bypass = not compute_quota.owner_bypass
+        embed = await self.build_embed()
+        state = "On" if compute_quota.owner_bypass else "Off"
+        embed.set_footer(text=f"Owner bypass: {state}")
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="Toggle Quota", style=discord.ButtonStyle.secondary, emoji="🎚️", row=2)
+    async def toggle_quota(self, interaction: discord.Interaction, button: discord.ui.Button):
+        compute_quota.enabled = not compute_quota.enabled
+        embed = await self.build_embed()
+        state = "Enabled" if compute_quota.enabled else "Disabled"
+        embed.set_footer(text=f"Compute quota: {state}")
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="Reset Quota", style=discord.ButtonStyle.danger, emoji="♻️", row=2)
+    async def reset_quota_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(QuotaResetModal(self))
+
+    @discord.ui.button(label="Back", style=discord.ButtonStyle.secondary, emoji="↩", row=2)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         embed = await self.parent.build_overview_embed()
         await interaction.response.edit_message(embed=embed, view=self.parent)
+
+
+class QuotaCapsModal(discord.ui.Modal, title="Compute Quota Caps"):
+    def __init__(self, cap_5h: float, cap_7d: float, panel):
+        super().__init__()
+        self.panel = panel
+        self.cap_5h_input = discord.ui.TextInput(
+            label="5-Hour Cap (USD)",
+            default=f"{cap_5h:.2f}",
+            max_length=10,
+            required=True,
+        )
+        self.cap_7d_input = discord.ui.TextInput(
+            label="7-Day Cap (USD)",
+            default=f"{cap_7d:.2f}",
+            max_length=10,
+            required=True,
+        )
+        self.add_item(self.cap_5h_input)
+        self.add_item(self.cap_7d_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            c5 = max(0.0, min(50.0, float(self.cap_5h_input.value)))
+            c7 = max(0.0, min(200.0, float(self.cap_7d_input.value)))
+            compute_quota.set_caps(cap_5h_usd=c5, cap_7d_usd=c7)
+            embed = await self.panel.build_embed()
+            embed.set_footer(text=f"Updated caps: ${c5:.2f}/5h • ${c7:.2f}/7d")
+            await interaction.response.edit_message(embed=embed, view=self.panel)
+        except ValueError:
+            await interaction.response.send_message("Invalid number format.", ephemeral=True)
+
+
+class QuotaResetModal(discord.ui.Modal, title="Reset Compute Quota"):
+    def __init__(self, panel):
+        super().__init__()
+        self.panel = panel
+        self.target_input = discord.ui.TextInput(
+            label="User ID (or 'all')",
+            placeholder="Discord user ID or all",
+            max_length=32,
+            required=True,
+        )
+        self.add_item(self.target_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw = self.target_input.value.strip()
+        if raw.lower() == "all":
+            count = await compute_quota.reset_user(None)
+            footer = f"Reset quota windows for all users ({count} cleared)"
+        elif raw.isdigit():
+            await compute_quota.reset_user(raw)
+            footer = f"Reset quota windows for {raw}"
+        else:
+            await interaction.response.send_message(
+                "Enter a numeric User ID or 'all'.", ephemeral=True
+            )
+            return
+        embed = await self.panel.build_embed()
+        embed.set_footer(text=footer)
+        await interaction.response.edit_message(embed=embed, view=self.panel)
 
 
 class TierEditModal(discord.ui.Modal):
@@ -250,7 +355,7 @@ class TierEditModal(discord.ui.Modal):
             if rl:
                 rl.set_tier_limit(self.tier_name, rps=rps, rpm=rpm)
 
-            embed = self.panel.build_embed()
+            embed = await self.panel.build_embed()
             embed.set_footer(text=f"✅ Updated {self.tier_name}: {rps} RPS / {rpm} RPM")
             await interaction.response.edit_message(embed=embed, view=self.panel)
         except ValueError:
@@ -808,6 +913,7 @@ class PollinationsPanel(discord.ui.View):
         session = await get_session()
         acct = await fetch_pollinations_account_status(session=session)
         summary = await usage_tracker.get_summary(hours=self.window_hours)
+        vertex = await usage_tracker.get_vertex_monthly_status()
         cat = catalog.get_health_summary()
         hc = cat["health_counts"]
 
@@ -838,12 +944,24 @@ class PollinationsPanel(discord.ui.View):
 
         usage_str = (
             f"Requests: `{summary['total_requests']}` "
-            f"(Free `{summary['free_requests']}` / Quest `{summary['quest_requests']}` / Ext `{summary['external_requests']}`)\n"
-            f"Est. Quest Spend: `${summary['estimated_cost_usd']:.5f}`\n"
+            f"(Free `{summary['free_requests']}` / Quest `{summary['quest_requests']}` / "
+            f"Vertex `{summary.get('vertex_requests', 0)}` / Ext `{summary['external_requests']}`)\n"
+            f"Est. Spend: `${summary['estimated_cost_usd']:.5f}`\n"
             f"Tokens: `{summary['prompt_tokens']:,}` in / `{summary['completion_tokens']:,}` out\n"
             f"Burst RPM: `{summary['current_rpm']}` now / `{summary['peak_rpm']}` peak\n"
             f"Avg Latency: `{summary['avg_latency_ms']}ms` • "
             f"Fallbacks: `{summary['fallback_requests']}` • Errors: `{summary['error_requests']}`"
+        )
+
+        cap_state = (
+            "⚠️ Cap reached (falling back to free)"
+            if vertex["capped"]
+            else f"Remaining: `${vertex['remaining_usd']:.4f}`"
+        )
+        vertex_str = (
+            f"Monthly Spend: `${vertex['spend_usd']:.4f}` / `${vertex['cap_usd']:.2f}` • {cap_state}\n"
+            f"Monthly Traffic: `{vertex['requests']}` req • "
+            f"`{vertex['prompt_tokens']:,}` in / `{vertex['completion_tokens']:,}` out"
         )
 
         top_models = summary.get("top_models") or []
@@ -871,6 +989,7 @@ class PollinationsPanel(discord.ui.View):
             color=discord.Color.teal(),
         )
         embed.add_field(name="Account Balance", value=acct_str, inline=False)
+        embed.add_field(name="Agent Platform (Vertex • UTC Month)", value=vertex_str, inline=False)
         embed.add_field(name="Live Catalog (Official Free/Quest)", value=cat_str, inline=False)
         embed.add_field(name=f"Usage ({self.window_hours}h)", value=usage_str, inline=False)
         embed.add_field(name="Top Models", value=models_str, inline=True)

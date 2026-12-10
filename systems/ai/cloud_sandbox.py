@@ -16,6 +16,7 @@ from collections import OrderedDict
 from typing import Any
 
 from systems.ai.mcp_client import mcp_client
+from systems.ai.quota import compute_quota, format_exhausted_notice
 from systems.ai.usage import usage_tracker
 
 MAX_SANDBOX_TIMEOUT_SECONDS = 30
@@ -32,7 +33,7 @@ ALLOWED_SANDBOX_TEMPLATES: dict[str, dict[str, Any]] = {
         "runtimePerSecond": 2 * 3.5e-6 + 2 * 1.125e-6,  # $0.00000925/s
         "cooldown_s": 20.0,
         "turn_burst": 4,
-        "user_hourly_limit": 6,
+        "user_hourly_limit": 0,
         "global_hourly_limit": 20,
     },
     "pollinations-large": {
@@ -40,7 +41,7 @@ ALLOWED_SANDBOX_TEMPLATES: dict[str, dict[str, Any]] = {
         "runtimePerSecond": 4 * 3.5e-6 + 8 * 1.125e-6,  # $0.000023/s
         "cooldown_s": 30.0,
         "turn_burst": 2,
-        "user_hourly_limit": 3,
+        "user_hourly_limit": 0,
         "global_hourly_limit": 8,
     },
 }
@@ -220,6 +221,12 @@ class CloudSandboxManager:
 
         tpl_cfg = ALLOWED_SANDBOX_TEMPLATES[tpl]
         uid = str(user_id or "anonymous")
+        allowed_q, q_status = await compute_quota.can_use_metered(user_id)
+        if not allowed_q:
+            return (
+                f"Error: {format_exhausted_notice(q_status)} — "
+                "cloud sandbox unavailable until reset."
+            )
         allowed, reason = mcp_client.quota_guard.check_and_consume(
             f"sandbox:{tpl}",
             uid,

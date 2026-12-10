@@ -18,6 +18,14 @@ async def _read_bounded(response: aiohttp.ClientResponse, max_bytes: int) -> byt
     if getattr(response, "content_length", None) and response.content_length > max_bytes:
         return None
     content = getattr(response, "content", None)
+    # StreamReader.read(n) returns a single chunk instead of reading to EOF, truncating larger audio.
+    if isinstance(content, aiohttp.StreamReader):
+        buf = bytearray()
+        async for chunk in content.iter_chunked(65536):
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                return None
+        return bytes(buf)
     if content is not None and hasattr(content, "read"):
         data = await content.read(max_bytes + 1)
     else:

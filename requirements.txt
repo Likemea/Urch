@@ -23,6 +23,7 @@ fake-useragent==2.2.0
 fonttools==4.61.1
 frozenlist==1.8.0
 gidgethub==5.4.0
+google-auth==2.49.1
 h11==0.16.0
 h2==4.3.0
 hpack==4.1.0

@@ -248,15 +248,9 @@ def test_safeguard_head_tail_sampling_and_randomized_legacy_boundary():
 
 @pytest.mark.asyncio
 async def test_safeguard_fail_closed_vs_fail_open():
-    with (
-        patch(
-            "systems.bot.safeguard.decide_safeguard",
-            AsyncMock(side_effect=RuntimeError("decision down")),
-        ),
-        patch(
-            "systems.bot.safeguard.call_model_direct",
-            AsyncMock(side_effect=RuntimeError("llm down")),
-        ),
+    with patch(
+        "systems.bot.safeguard.call_model_direct",
+        AsyncMock(side_effect=RuntimeError("llm down")),
     ):
         res_open = await check_safeguard([], "hello", "hi", fail_closed=False)
         res_closed = await check_safeguard([], "hello", "hi", fail_closed=True)

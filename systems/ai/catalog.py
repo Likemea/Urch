@@ -43,7 +43,8 @@ LEGACY_TEXT_MODEL_MAP: dict[str, str] = {
     "community/AkshayCoder48/gpt-4o-latest": "openai/gpt-5.4-nano",
     "deepseek-v3": "deepseek/deepseek-v4.1-flash",
     "community/AkshayCoder48/deepseek-v3": "deepseek/deepseek-v4.1-flash",
-    "gemini-2.5-flash": "openai/gpt-6-luna",
+    "gemini-2.5-flash": "google/gemini-3.5-flash",
+    "gemini-2.5-pro": "google/gemini-3.1-pro-preview",
     "community/AkshayCoder48/gemini-2.5-flash": "openai/gpt-6-luna",
     "step-3.7-flash": "minimax/minimax-m3.1-flash",
     "community/AkshayCoder48/step-3.7-flash": "minimax/minimax-m3.1-flash",
@@ -196,6 +197,166 @@ STATIC_EXTERNAL_TEXT_MODELS: dict[str, dict[str, Any]] = {
         "pricing": {},
         "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
         "router_info": "High weight. Frontier reasoning, coding, vision, and agentic tool use.",
+    },
+    # ── Google Cloud Agent Platform (Vertex AI) ───────────────────────────────
+    "gemini-3-flash": {
+        "id": "google/gemini-3-flash-preview",
+        "disp": "Gemini 3 Flash",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "vision": True,
+        "reasoning_effort": True,
+        "tools": True,
+        "response_format": True,
+        "routable": False,
+        "pricing": {
+            "promptTextTokens": 0.50 / 1_000_000.0,
+            "promptCachedTokens": 0.05 / 1_000_000.0,
+            "completionTextTokens": 3.00 / 1_000_000.0,
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+        "router_info": "Agent Platform serverless model. Fast Gemini 3 Flash with vision, reasoning, and tools.",
+    },
+    "gemini-3.5-flash": {
+        "id": "google/gemini-3.5-flash",
+        "disp": "Gemini 3.5 Flash",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "vision": True,
+        "reasoning_effort": True,
+        "tools": True,
+        "response_format": True,
+        "routable": False,
+        "pricing": {
+            "promptTextTokens": 0.50 / 1_000_000.0,
+            "promptCachedTokens": 0.05 / 1_000_000.0,
+            "completionTextTokens": 3.00 / 1_000_000.0,
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+        "router_info": "Agent Platform serverless model. Fast vision, reasoning, and tool calling.",
+    },
+    "gemini-3.1-pro": {
+        "id": "google/gemini-3.1-pro-preview",
+        "disp": "Gemini 3.1 Pro",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "vision": True,
+        "reasoning_effort": True,
+        "tools": True,
+        "response_format": True,
+        "routable": False,
+        "pricing": {
+            "promptTextTokens": 2.00 / 1_000_000.0,
+            "promptCachedTokens": 0.20 / 1_000_000.0,
+            "completionTextTokens": 12.00 / 1_000_000.0,
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+        "router_info": "Agent Platform serverless model. High-depth reasoning, coding, vision, and tools.",
+    },
+    "glm-5.2": {
+        "id": "zai-org/glm-5.2-maas",
+        "disp": "GLM 5.2",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "vision": False,
+        "reasoning_effort": True,
+        "tools": True,
+        "response_format": True,
+        "routable": False,
+        "pricing": {
+            "promptTextTokens": 0.60 / 1_000_000.0,
+            "promptCachedTokens": 0.10 / 1_000_000.0,
+            "completionTextTokens": 2.20 / 1_000_000.0,
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+        "router_info": "Agent Platform MaaS model. Long-context coding and agentic tool calling.",
+    },
+    "muse-ember-1.1": {
+        "id": "muse-ember-1.1",
+        "disp": "Muse Ember 1.1",
+        "provider": "vertex_meta",
+        "access_tier": "vertex",
+        "vision": True,
+        "reasoning_effort": True,
+        "tools": True,
+        "response_format": False,
+        "routable": False,
+        "pricing": {
+            "promptTextTokens": 0.07 / 1_000_000.0,
+            "promptCachedTokens": 0.002 / 1_000_000.0,
+            "completionTextTokens": 0.35 / 1_000_000.0,
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+        "router_info": "Agent Platform Meta Muse Ember 1.1. Fast reasoning, vision, and tool calling.",
+    },
+}
+
+STATIC_VERTEX_IMAGE_MODELS: dict[str, dict[str, Any]] = {
+    "nano-banana-2-lite": {
+        "id": "gemini-3.1-flash-lite-image",
+        "disp": "Nano Banana 2 Lite",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "category": "image",
+        "flat_rate": True,
+        "pricing": {"completionImageTokens": 0.030},
+        "generation_defaults": {
+            "imageConfig": {"imageSize": "1K"},
+            "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+    },
+    "nano-banana-2.1": {
+        "id": "gemini-nano-banana-2.1",
+        "disp": "Nano Banana 2.1",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "category": "image",
+        "flat_rate": True,
+        "pricing": {"completionImageTokens": 0.034},
+        "generation_defaults": {
+            "imageConfig": {"imageSize": "1K"},
+            "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+    },
+    "nano-banana": {
+        "id": "gemini-2.5-flash-image",
+        "disp": "Nano Banana (2.5)",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "category": "image",
+        "flat_rate": True,
+        "pricing": {"completionImageTokens": 0.039},
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+    },
+    "nano-banana-2": {
+        "id": "gemini-3.1-flash-image",
+        "disp": "Nano Banana 2",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "category": "image",
+        "flat_rate": True,
+        "pricing": {"completionImageTokens": 0.045},
+        "generation_defaults": {
+            "imageConfig": {"imageSize": "512"},
+            "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+    },
+    "nano-banana-3": {
+        "id": "gemini-nano-banana-3",
+        "disp": "Nano Banana 3",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "category": "image",
+        "flat_rate": True,
+        "pricing": {"completionImageTokens": 0.050},
+        "generation_defaults": {
+            "imageConfig": {"imageSize": "512x512"},
+            "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
     },
 }
 
@@ -925,6 +1086,9 @@ class ModelCatalog:
                     key = _make_short_key(seed["name"], new_images)
                     new_images[key] = _normalize_media_entry(seed)
 
+        for k, v in STATIC_VERTEX_IMAGE_MODELS.items():
+            new_images.setdefault(k, dict(v))
+
         if not new_decisions:
             for seed in SEED_POLLINATIONS_RAW:
                 if seed.get("category") == "decision":
@@ -1102,6 +1266,8 @@ class ModelCatalog:
         exclude_key: str | None = None,
         require_vision: bool = False,
         require_tools: bool = False,
+        allow_vertex: bool = True,
+        allow_metered: bool = True,
     ) -> list[str]:
         """Return ordered healthy low-cost fallback keys for Pollinations/external failover."""
         preferred = [
@@ -1112,17 +1278,29 @@ class ModelCatalog:
             "deepseek-v4.1-flash",
             "glm-5.3-flash",
             "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
         ]
         chain: list[str] = []
         seen: set[str] = set()
         if exclude_key:
             seen.add(exclude_key)
 
+        vertex_providers = ("vertex", "vertex_anthropic", "vertex_meta")
+
+        def _is_disallowed(entry: dict[str, Any]) -> bool:
+            if not allow_vertex and entry.get("provider") in vertex_providers:
+                return True
+            if not allow_metered and entry.get("access_tier") not in ("free", "external"):
+                return True
+            return False
+
         def _collect(need_tools: bool) -> None:
             for key in preferred:
                 if key in seen or key not in self.models:
                     continue
                 entry = self.models[key]
+                if _is_disallowed(entry):
+                    continue
                 if require_vision and not entry.get("vision"):
                     continue
                 if need_tools and not entry.get("tools"):
@@ -1134,6 +1312,8 @@ class ModelCatalog:
             if not chain:
                 for key, entry in self.models.items():
                     if key in seen:
+                        continue
+                    if _is_disallowed(entry):
                         continue
                     if require_vision and not entry.get("vision"):
                         continue

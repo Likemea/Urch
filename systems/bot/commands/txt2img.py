@@ -4,8 +4,10 @@ from discord import app_commands
 from discord.ext import commands
 
 from systems.ai.catalog import DEFAULT_IMAGE_MODEL, catalog, is_model_healthy
-from systems.ai.functions.image_gen import generate_image
+from systems.ai.functions.image_gen import VALID_NANO_BANANA_ASPECT_RATIOS, generate_image
 from systems.ai.providers import IMAGE_MODELS
+from systems.ai.quota import compute_quota, format_exhausted_notice
+from systems.ai.usage import usage_tracker
 from systems.bot.safeguard import check_safeguard
 
 
@@ -37,7 +39,7 @@ class Txt2ImgCommand(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-    @app_commands.command(name="txt2img", description="Generate an image via Pollinations")
+    @app_commands.command(name="txt2img", description="Generate an image")
     @app_commands.describe(
         prompt="Description of the image",
         model="AI model to use",
@@ -45,6 +47,10 @@ class Txt2ImgCommand(commands.Cog):
         height="Height of the image",
         seed="Seed for reproducible results (-1 for random)",
         enhance="Urch prompt enhancement",
+        aspect_ratio="Aspect ratio (Nano Banana models only)",
+    )
+    @app_commands.choices(
+        aspect_ratio=[app_commands.Choice(name=r, value=r) for r in VALID_NANO_BANANA_ASPECT_RATIOS]
     )
     @app_commands.autocomplete(model=_image_model_autocomplete)
     async def txt2img(
@@ -56,6 +62,7 @@ class Txt2ImgCommand(commands.Cog):
         height: app_commands.Range[int, 128, 1024] = 512,
         seed: int = -1,
         enhance: bool = False,
+        aspect_ratio: app_commands.Choice[str] | None = None,
     ):
         user_id = str(interaction.user.id)
         rl = getattr(self.bot, "rate_limiter", None)
@@ -91,6 +98,21 @@ class Txt2ImgCommand(commands.Cog):
 
         try:
             resolved = catalog.resolve_image_entry(model)
+            quota_notice: str | None = None
+            if resolved.get("access_tier") not in ("free", "external"):
+                user_allowed, q_status = await compute_quota.can_use_metered(user_id)
+                if not user_allowed:
+                    resolved = catalog.resolve_image_entry(DEFAULT_IMAGE_MODEL)
+                    quota_notice = format_exhausted_notice(
+                        q_status, fallback_label=f"using {resolved['disp']}"
+                    )
+                elif (
+                    resolved.get("provider") == "vertex" and await usage_tracker.is_vertex_capped()
+                ):
+                    resolved = catalog.resolve_image_entry(DEFAULT_IMAGE_MODEL)
+                    quota_notice = f"Monthly Vertex cap reached • using {resolved['disp']}"
+
+            ratio_val = aspect_ratio.value if aspect_ratio else None
             file = await generate_image(
                 prompt=prompt,
                 model=resolved["id"],
@@ -98,6 +120,7 @@ class Txt2ImgCommand(commands.Cog):
                 height=height,
                 seed=seed,
                 enhance=enhance,
+                aspect_ratio=ratio_val,
                 user_id=user_id,
                 feature="txt2img",
             )
@@ -107,13 +130,17 @@ class Txt2ImgCommand(commands.Cog):
                 embed.add_field(name="Prompt", value=f"**{prompt}**", inline=False)
                 embed.add_field(name="Model", value=f"**{resolved['disp']}**", inline=False)
 
-                footer_parts = [f"{width}x{height}", f"seed: {seed}"]
-                if enhance:
-                    footer_parts.append("enhanced")
+                if resolved.get("provider") == "vertex":
+                    footer_parts = [ratio_val or "1:1"]
+                else:
+                    footer_parts = [f"{width}x{height}", f"seed: {seed}"]
+                    if enhance:
+                        footer_parts.append("enhanced")
 
                 embed.set_footer(text=" | ".join(footer_parts))
                 embed.set_image(url=f"attachment://{file.filename}")
-                await interaction.followup.send(embed=embed, file=file)
+                content = f"-# {quota_notice}" if quota_notice else None
+                await interaction.followup.send(content=content, embed=embed, file=file)
             else:
                 await interaction.followup.send(
                     "❌ Failed to generate image. Please try again later.", ephemeral=True

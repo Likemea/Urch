@@ -20,6 +20,7 @@ import aiohttp
 import discord
 
 from systems.ai.providers import PROVIDERS, get_session
+from systems.ai.quota import compute_quota, format_exhausted_notice
 from systems.ai.usage import usage_tracker
 
 MCP_BASE_URL = "https://gen.pollinations.ai/mcp"
@@ -91,7 +92,7 @@ MCP_SERVERS: dict[str, dict[str, Any]] = {
         "description": "Render Vega-Lite charts (renderChart), Mermaid diagrams (renderDiagram), and PNG tables (renderTable).",
         "cooldown_s": 10.0,
         "turn_burst": 4,
-        "user_hourly_limit": 8,
+        "user_hourly_limit": 0,
         "global_hourly_limit": 40,
     },
     "ffmpeg": {
@@ -102,7 +103,7 @@ MCP_SERVERS: dict[str, dict[str, Any]] = {
         "description": "Probe (probeMedia) or trim/convert/compress/remix public HTTPS audio/video (runFfmpeg).",
         "cooldown_s": 15.0,
         "turn_burst": 3,
-        "user_hourly_limit": 5,
+        "user_hourly_limit": 0,
         "global_hourly_limit": 25,
     },
     # ── Internal-only: wrapped exclusively by systems/ai/cloud_sandbox.py ─────
@@ -155,7 +156,7 @@ class MeteredQuotaGuard:
         user_id: str | None,
         *,
         cooldown_s: float,
-        user_hourly_limit: int,
+        user_hourly_limit: int | None = None,
         global_hourly_limit: int,
         is_metered: bool,
         now: float | None = None,
@@ -188,7 +189,7 @@ class MeteredQuotaGuard:
         u_dq = self._user_events[u_key]
         self._prune(u_dq, cutoff)
 
-        if len(u_dq) >= user_hourly_limit:
+        if user_hourly_limit and user_hourly_limit > 0 and len(u_dq) >= user_hourly_limit:
             return (
                 False,
                 f"Your hourly limit ({user_hourly_limit}/hr) for '{bucket_key}' was reached.",
@@ -306,7 +307,15 @@ async def _download_allowed_media(
                 return None
             if resp.content_length and resp.content_length > MAX_MEDIA_DOWNLOAD_BYTES:
                 return None
-            data = await resp.content.read(MAX_MEDIA_DOWNLOAD_BYTES + 1)
+            if isinstance(resp.content, aiohttp.StreamReader):
+                buf_raw = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    buf_raw.extend(chunk)
+                    if len(buf_raw) > MAX_MEDIA_DOWNLOAD_BYTES:
+                        return None
+                data = bytes(buf_raw)
+            else:
+                data = await resp.content.read(MAX_MEDIA_DOWNLOAD_BYTES + 1)
             if not data or len(data) > MAX_MEDIA_DOWNLOAD_BYTES:
                 return None
             ct = resp.headers.get("Content-Type", "")
@@ -455,6 +464,10 @@ class PollinationsMCPClient:
         is_metered = cfg["access_tier"] != "free"
 
         if enforce_quota:
+            if is_metered:
+                allowed_q, q_status = await compute_quota.can_use_metered(user_id)
+                if not allowed_q:
+                    return f"Error: {format_exhausted_notice(q_status)}.", []
             allowed, reason = self.quota_guard.check_and_consume(
                 f"mcp:{server_id}",
                 user_id,

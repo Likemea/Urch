@@ -20,6 +20,7 @@ from systems.core.database import db
 
 POLLINATIONS_BALANCE_URL = "https://gen.pollinations.ai/account/balance"
 POLLINATIONS_KEY_URL = "https://gen.pollinations.ai/account/key"
+VERTEX_PROVIDERS = ("vertex", "vertex_anthropic", "vertex_meta")
 
 # Async-task-scoped context so agent loops attribute usage without breaking 2-arg call_provider mocks.
 current_usage_user_id: ContextVar[str | None] = ContextVar("current_usage_user_id", default=None)
@@ -107,6 +108,8 @@ class UsageTracker:
         self.session_errors: int = 0
         self.session_fallbacks: int = 0
         self.session_estimated_usd: float = 0.0
+        self.session_vertex_usd: float = 0.0
+        self.session_vertex_requests: int = 0
 
     def _record_burst_tick(self, now: float) -> None:
         self._recent_ts.append(now)
@@ -168,6 +171,9 @@ class UsageTracker:
 
         self.session_requests += 1
         self.session_estimated_usd += cost_usd
+        if provider in VERTEX_PROVIDERS:
+            self.session_vertex_usd += cost_usd
+            self.session_vertex_requests += 1
         if status == "error":
             self.session_errors += 1
         elif status == "fallback":
@@ -193,6 +199,14 @@ class UsageTracker:
             except Exception as exc:
                 print(f"[Usage] DB record failed: {exc}")
 
+        if cost_usd > 0.0 and effective_user is not None:
+            try:
+                from systems.ai.quota import compute_quota
+
+                await compute_quota.on_metered_usage(str(effective_user), cost_usd, now)
+            except Exception as exc:
+                print(f"[Usage] Quota update failed: {exc}")
+
         return cost_usd
 
     async def get_summary(self, hours: int = 24) -> dict[str, Any]:
@@ -206,6 +220,7 @@ class UsageTracker:
             "free_requests": 0,
             "quest_requests": 0,
             "external_requests": 0,
+            "vertex_requests": 0,
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "estimated_cost_usd": 0.0,
@@ -226,6 +241,39 @@ class UsageTracker:
         except Exception as exc:
             print(f"[Usage] Summary query failed: {exc}")
             return base
+
+    async def get_vertex_monthly_status(self) -> dict[str, Any]:
+        """Return current UTC month Agent Platform (Vertex) spend vs configured monthly cap."""
+        cap = max(0.0, float(getattr(config, "VERTEX_MONTHLY_CAP_USD", 5.0)))
+        spend = self.session_vertex_usd
+        requests = self.session_vertex_requests
+        prompt_tokens = 0
+        completion_tokens = 0
+
+        if db.conn is not None:
+            try:
+                monthly = await db.get_provider_monthly_spend(VERTEX_PROVIDERS)
+                spend = float(monthly.get("spend_usd") or 0.0)
+                requests = int(monthly.get("requests") or 0)
+                prompt_tokens = int(monthly.get("prompt_tokens") or 0)
+                completion_tokens = int(monthly.get("completion_tokens") or 0)
+            except Exception as exc:
+                print(f"[Usage] Vertex monthly spend query failed: {exc}")
+
+        remaining = max(0.0, cap - spend)
+        return {
+            "spend_usd": round(spend, 6),
+            "cap_usd": round(cap, 2),
+            "remaining_usd": round(remaining, 6),
+            "capped": spend >= cap,
+            "requests": requests,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        }
+
+    async def is_vertex_capped(self) -> bool:
+        status = await self.get_vertex_monthly_status()
+        return bool(status["capped"])
 
 
 async def fetch_pollinations_account_status(

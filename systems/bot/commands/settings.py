@@ -4,6 +4,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from systems.ai.catalog import catalog, is_model_healthy
+from systems.ai.quota import compute_quota, format_quota_lines
 from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
 from systems.game.utils import (
     MODEL_LIST,
@@ -63,8 +64,14 @@ class SettingsCommand(commands.Cog):
             params_display.append(f"**{k.replace('_', ' ').title()}:** {val_str}")
 
         params_str = "\n".join(params_display)
+        quota_status = await compute_quota.get_status(str(interaction.user.id))
         embed = discord.Embed(
             title="⚙️ Your AI Parameters", description=params_str, color=discord.Color.blue()
+        )
+        embed.add_field(
+            name="Compute Quota",
+            value=format_quota_lines(quota_status, show_usd=False),
+            inline=False,
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 

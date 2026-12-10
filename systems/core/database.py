@@ -313,6 +313,19 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_ai_usage_model ON ai_usage_metrics (model_id, timestamp)"
         ):
             pass
+        async with self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_usage_user_time ON ai_usage_metrics (user_id, timestamp)"
+        ):
+            pass
+
+        async with self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_quota_windows (
+                user_id TEXT PRIMARY KEY,
+                window_5h_start REAL,
+                window_7d_start REAL
+            )
+        """):
+            pass
 
         await self.conn.commit()
         await self._sanitize_glitched_potions()
@@ -2071,6 +2084,7 @@ class Database:
                     SUM(CASE WHEN access_tier = 'free' THEN 1 ELSE 0 END) AS free_requests,
                     SUM(CASE WHEN access_tier = 'quest' THEN 1 ELSE 0 END) AS quest_requests,
                     SUM(CASE WHEN access_tier = 'external' THEN 1 ELSE 0 END) AS external_requests,
+                    SUM(CASE WHEN access_tier = 'vertex' THEN 1 ELSE 0 END) AS vertex_requests,
                     COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
                     COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                     COALESCE(SUM(estimated_cost_usd), 0.0) AS estimated_cost_usd,
@@ -2153,6 +2167,7 @@ class Database:
             "free_requests": int(row["free_requests"] or 0) if row else 0,
             "quest_requests": int(row["quest_requests"] or 0) if row else 0,
             "external_requests": int(row["external_requests"] or 0) if row else 0,
+            "vertex_requests": int(row["vertex_requests"] or 0) if row else 0,
             "prompt_tokens": int(row["prompt_tokens"] or 0) if row else 0,
             "completion_tokens": int(row["completion_tokens"] or 0) if row else 0,
             "estimated_cost_usd": float(row["estimated_cost_usd"] or 0.0) if row else 0.0,
@@ -2162,6 +2177,120 @@ class Database:
             "top_features": top_features,
             "top_users": top_users,
         }
+
+    async def get_provider_monthly_spend(
+        self,
+        provider: str | tuple[str, ...],
+        *,
+        year: int | None = None,
+        month: int | None = None,
+    ) -> Dict[str, Any]:
+        """Aggregate a provider's (or provider group's) UTC calendar-month spend and tokens."""
+        await self._check_conn()
+        providers = (provider,) if isinstance(provider, str) else tuple(provider)
+        placeholders = ",".join("?" for _ in providers)
+        now_utc = datetime.now(timezone.utc)
+        target_year = year if year is not None else now_utc.year
+        target_month = month if month is not None else now_utc.month
+        month_start = datetime(target_year, target_month, 1, tzinfo=timezone.utc).timestamp()
+        if target_month == 12:
+            month_end = datetime(target_year + 1, 1, 1, tzinfo=timezone.utc).timestamp()
+        else:
+            month_end = datetime(target_year, target_month + 1, 1, tzinfo=timezone.utc).timestamp()
+
+        async with self._lock:
+            async with self.conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0.0) AS spend_usd
+                FROM ai_usage_metrics
+                WHERE provider IN ({placeholders}) AND timestamp >= ? AND timestamp < ?
+                """,
+                (*providers, month_start, month_end),
+            ) as cur:
+                row = await cur.fetchone()
+
+        return {
+            "provider": providers[0] if len(providers) == 1 else ",".join(providers),
+            "requests": int(row["requests"] or 0) if row else 0,
+            "prompt_tokens": int(row["prompt_tokens"] or 0) if row else 0,
+            "completion_tokens": int(row["completion_tokens"] or 0) if row else 0,
+            "spend_usd": float(row["spend_usd"] or 0.0) if row else 0.0,
+        }
+
+    async def get_user_quota_windows(self, user_id: str) -> tuple[float | None, float | None]:
+        """Return (window_5h_start, window_7d_start) timestamps for a user."""
+        if not self.conn:
+            return None, None
+        async with self._lock:
+            async with self.conn.execute(
+                "SELECT window_5h_start, window_7d_start FROM user_quota_windows WHERE user_id = ?",
+                (str(user_id),),
+            ) as cur:
+                row = await cur.fetchone()
+        if not row:
+            return None, None
+        return (
+            float(row["window_5h_start"]) if row["window_5h_start"] is not None else None,
+            float(row["window_7d_start"]) if row["window_7d_start"] is not None else None,
+        )
+
+    async def set_user_quota_windows(
+        self,
+        user_id: str,
+        window_5h_start: float | None,
+        window_7d_start: float | None,
+    ) -> None:
+        """Persist active session-anchored 5h and 7d quota window start timestamps."""
+        if not self.conn:
+            return
+        async with self._lock:
+            await self.conn.execute(
+                """
+                INSERT INTO user_quota_windows (user_id, window_5h_start, window_7d_start)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    window_5h_start = excluded.window_5h_start,
+                    window_7d_start = excluded.window_7d_start
+                """,
+                (str(user_id), window_5h_start, window_7d_start),
+            )
+            await self._commit_if_not_in_tx()
+
+    async def get_user_metered_spend_since(self, user_id: str, since_ts: float) -> float:
+        """Sum positive estimated_cost_usd for a user since `since_ts`."""
+        if not self.conn:
+            return 0.0
+        async with self._lock:
+            async with self.conn.execute(
+                """
+                SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS spend_usd
+                FROM ai_usage_metrics
+                WHERE user_id = ? AND timestamp >= ? AND estimated_cost_usd > 0
+                """,
+                (str(user_id), float(since_ts)),
+            ) as cur:
+                row = await cur.fetchone()
+        return float(row["spend_usd"] or 0.0) if row else 0.0
+
+    async def reset_user_quota_windows(self, user_id: str | None = None) -> int:
+        """Clear quota window anchors for one user or all users."""
+        if not self.conn:
+            return 0
+        async with self._lock:
+            if user_id is not None:
+                cur = await self.conn.execute(
+                    "DELETE FROM user_quota_windows WHERE user_id = ?",
+                    (str(user_id),),
+                )
+            else:
+                cur = await self.conn.execute("DELETE FROM user_quota_windows")
+            deleted = cur.rowcount or 0
+            await self._commit_if_not_in_tx()
+        return deleted
 
     async def close(self):
         async with self._lock:

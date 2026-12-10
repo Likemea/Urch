@@ -84,7 +84,11 @@ AGENT_TOOLS = [
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "A detailed text prompt describing the image to generate (required if media_type is 'image').",
+                        "description": (
+                            "Image prompt (required if media_type is 'image'). Write a concrete scene "
+                            "(subject, action, setting, composition, lighting/style) instead of keyword lists; "
+                            "frame positively, quote exact on-image text, and use HEX colors when precision matters."
+                        ),
                     },
                     "input": {
                         "type": "string",
@@ -92,7 +96,38 @@ AGENT_TOOLS = [
                     },
                     "model": {
                         "type": "string",
-                        "description": "Model to use for image generation (e.g. 'zimage', 'flux', 'klein') or text-to-speech (defaults to 'openai/tts-1').",
+                        "description": (
+                            "Model for image generation/editing (e.g. 'zimage', 'flux', 'klein', "
+                            "'nano-banana-2-lite', 'nano-banana-2.1', 'nano-banana-3', "
+                            "'nano-banana-2', 'nano-banana') "
+                            "or text-to-speech (defaults to 'openai/tts-1')."
+                        ),
+                    },
+                    "image_url": {
+                        "type": "string",
+                        "description": (
+                            "Optional source image URL to edit with Nano Banana (e.g. user attachment or "
+                            "replied-to image). When set, target one specific change and end `prompt` "
+                            "with a keep clause locking untouched areas."
+                        ),
+                    },
+                    "aspect_ratio": {
+                        "type": "string",
+                        "enum": [
+                            "1:1",
+                            "16:9",
+                            "9:16",
+                            "4:3",
+                            "3:4",
+                            "4:5",
+                            "5:4",
+                            "3:2",
+                            "2:3",
+                            "21:9",
+                        ],
+                        "description": (
+                            "Optional output aspect ratio (Nano Banana models only; ignored by other image models)."
+                        ),
                     },
                     "voice": {
                         "type": "string",

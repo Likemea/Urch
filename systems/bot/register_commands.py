@@ -379,6 +379,27 @@ commands = [
                 "type": 5,
                 "required": False,
             },
+            {
+                "name": "aspect_ratio",
+                "description": "Aspect ratio (Nano Banana models only)",
+                "type": 3,
+                "required": False,
+                "choices": [
+                    {"name": r, "value": r}
+                    for r in (
+                        "1:1",
+                        "16:9",
+                        "9:16",
+                        "4:3",
+                        "3:4",
+                        "4:5",
+                        "5:4",
+                        "3:2",
+                        "2:3",
+                        "21:9",
+                    )
+                ],
+            },
         ],
     },
     {
