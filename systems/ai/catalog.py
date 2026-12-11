@@ -1309,7 +1309,7 @@ class ModelCatalog:
         if exclude_key:
             seen.add(exclude_key)
 
-        vertex_providers = ("vertex", "vertex_anthropic", "vertex_meta")
+        vertex_providers = ("vertex", "vertex_meta")
 
         def _is_disallowed(entry: dict[str, Any]) -> bool:
             if not allow_vertex and entry.get("provider") in vertex_providers:

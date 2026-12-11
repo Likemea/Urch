@@ -359,13 +359,14 @@ async def test_vertex_post_uses_adc_bearer_token():
 
 
 @pytest.mark.asyncio
-async def test_vertex_anthropic_raw_predict_adapter_and_shared_cap(fresh_db):
-    """Verify Claude 4.5 registration, OpenAI<->Anthropic translation, and shared $5 cap."""
+async def test_vertex_static_models_and_shared_cap(fresh_db):
+    """Verify static Vertex model registration and shared $5 monthly Vertex cap."""
     from datetime import UTC, datetime
 
-    from systems.ai.providers import _post
+    from systems.ai.providers import PROVIDERS
     from systems.ai.usage import usage_tracker
 
+    assert "vertex_anthropic" not in PROVIDERS
     for key, expected_id, expected_provider in (
         ("gemini-3-flash", "google/gemini-3-flash-preview", "vertex"),
         ("glm-5.2", "zai-org/glm-5.2-maas", "vertex"),
@@ -375,95 +376,12 @@ async def test_vertex_anthropic_raw_predict_adapter_and_shared_cap(fresh_db):
         assert MODELS[key]["access_tier"] == "vertex"
         assert MODELS[key]["routable"] is False
 
-    captured = {}
-
-    class _FakeAnthResp:
-        status = 200
-        headers = {}
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-
-        def raise_for_status(self):
-            return None
-
-        async def json(self):
-            return {
-                "id": "msg_123",
-                "stop_reason": "tool_use",
-                "content": [
-                    {"type": "text", "text": "Checking weather."},
-                    {
-                        "type": "tool_use",
-                        "id": "toolu_1",
-                        "name": "web_search",
-                        "input": {"query": "tokyo weather"},
-                    },
-                ],
-                "usage": {
-                    "input_tokens": 100,
-                    "cache_read_input_tokens": 50,
-                    "output_tokens": 40,
-                },
-            }
-
-    class _FakeSession:
-        def post(self, url, headers=None, json=None, timeout=None):
-            captured["url"] = url
-            captured["headers"] = dict(headers or {})
-            captured["body"] = json
-            return _FakeAnthResp()
-
-    openai_payload = {
-        "model": "claude-sonnet-4-5@20250929",
-        "messages": [
-            {"role": "system", "content": "Be concise."},
-            {"role": "user", "content": "Weather in Tokyo?"},
-        ],
-        "tools": [
-            {
-                "type": "function",
-                "function": {
-                    "name": "web_search",
-                    "description": "Search web",
-                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
-                },
-            }
-        ],
-        "max_completion_tokens": 2048,
-    }
-
-    with (
-        patch(
-            "systems.ai.providers._get_vertex_access_token",
-            AsyncMock(return_value="adc-anth-tok"),
-        ),
-        patch("systems.ai.providers.get_session", AsyncMock(return_value=_FakeSession())),
-    ):
-        resp = await _post("vertex_anthropic", openai_payload)
-
-    assert "/publishers/anthropic/models/claude-sonnet-4-5@20250929:rawPredict" in captured["url"]
-    assert captured["headers"]["Authorization"] == "Bearer adc-anth-tok"
-    assert captured["body"]["anthropic_version"] == "vertex-2023-10-16"
-    assert captured["body"]["system"] == "Be concise."
-    assert captured["body"]["tools"][0]["name"] == "web_search"
-    assert resp["choices"][0]["finish_reason"] == "tool_calls"
-    assert resp["choices"][0]["message"]["content"] == "Checking weather."
-    assert resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "web_search"
-    assert resp["usage"]["prompt_tokens"] == 150
-    assert resp["usage"]["prompt_tokens_details"]["cached_tokens"] == 50
-    assert resp["usage"]["completion_tokens"] == 40
-
-    # Verify spend recorded under vertex_anthropic counts toward the shared $5 Vertex cap.
     now_ts = datetime.now(UTC).timestamp()
     await fresh_db.record_ai_usage(
         timestamp=now_ts,
         feature="chat",
-        provider="vertex_anthropic",
-        model_id="claude-sonnet-4-5@20250929",
+        provider="vertex",
+        model_id="google/gemini-3-flash-preview",
         access_tier="vertex",
         user_id="123",
         prompt_tokens=100_000,

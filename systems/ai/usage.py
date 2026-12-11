@@ -21,7 +21,7 @@ from systems.core.database import db
 
 POLLINATIONS_BALANCE_URL = "https://gen.pollinations.ai/account/balance"
 POLLINATIONS_KEY_URL = "https://gen.pollinations.ai/account/key"
-VERTEX_PROVIDERS = ("vertex", "vertex_anthropic", "vertex_meta")
+VERTEX_PROVIDERS = ("vertex", "vertex_meta")
 
 # Async-task-scoped context so agent loops attribute usage without breaking 2-arg call_provider mocks.
 current_usage_user_id: ContextVar[str | None] = ContextVar("current_usage_user_id", default=None)

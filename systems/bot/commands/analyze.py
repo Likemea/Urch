@@ -4,7 +4,7 @@ from discord import Interaction, app_commands
 from discord.ext import commands
 
 from systems.ai.devlog import ai_request_context, log_request_start
-from systems.ai.prompts import build_system_message
+from systems.ai.prompts import attach_turn_context, build_system_message, build_turn_context
 from systems.ai.providers import call_provider
 from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
 from systems.game.utils import get_user_ai_params
@@ -32,7 +32,8 @@ async def generate_analysis(
 
     is_dm = isinstance(channel, discord.DMChannel)
     user_name = getattr(user, "display_name", None) or getattr(user, "name", None)
-    system_msg = build_system_message(
+    system_msg = build_system_message(enabled_tools=[], mode="analyze")
+    turn_ctx = build_turn_context(
         user_name=user_name if isinstance(user_name, str) else None,
         is_dm=is_dm,
         guild_name=getattr(guild, "name", None) if guild else None,
@@ -40,19 +41,21 @@ async def generate_analysis(
         member_count=getattr(guild, "member_count", None) if guild else None,
         user_persona=user_params.get("user_persona", ""),
         ai_persona=user_params.get("ai_persona", ""),
-        enabled_tools=[],
         mode="analyze",
     )
 
     messages = [
         system_msg,
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": image_url}},
-            ],
-        },
+        attach_turn_context(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            },
+            turn_ctx,
+        ),
     ]
 
     payload = {

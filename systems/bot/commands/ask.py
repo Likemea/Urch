@@ -6,7 +6,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from systems.ai.devlog import ai_request_context, log_reply, log_request_start
-from systems.ai.prompts import build_system_message
+from systems.ai.prompts import attach_turn_context, build_system_message, build_turn_context
 from systems.ai.providers import FALLBACK_MODEL_KEY, MODELS, call_provider
 from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
 from systems.game.utils import get_user_ai_params
@@ -24,7 +24,8 @@ async def generate_response(prompt, user_id, *, user=None, channel=None, guild=N
 
     is_dm = isinstance(channel, discord.DMChannel)
     user_name = getattr(user, "display_name", None) or getattr(user, "name", None)
-    system_msg = build_system_message(
+    system_msg = build_system_message(enabled_tools=[], mode="ask")
+    turn_ctx = build_turn_context(
         user_name=user_name if isinstance(user_name, str) else None,
         is_dm=is_dm,
         guild_name=getattr(guild, "name", None) if guild else None,
@@ -32,13 +33,12 @@ async def generate_response(prompt, user_id, *, user=None, channel=None, guild=N
         member_count=getattr(guild, "member_count", None) if guild else None,
         user_persona=user_params.get("user_persona", ""),
         ai_persona=user_params.get("ai_persona", ""),
-        enabled_tools=[],
         mode="ask",
     )
 
     messages = [
         system_msg,
-        {"role": "user", "content": prompt},
+        attach_turn_context({"role": "user", "content": prompt}, turn_ctx),
     ]
 
     payload = {

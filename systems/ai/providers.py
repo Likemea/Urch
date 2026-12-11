@@ -88,8 +88,7 @@ def _parse_client_error(status: int, body: str, headers: Any = None) -> Provider
 
 # ── Provider Registry ─────────────────────────────────────────────────────────
 _VERTEX_SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
-_VERTEX_PROVIDERS = frozenset({"vertex", "vertex_anthropic", "vertex_meta"})
-_VERTEX_ANTHROPIC_VERSION = "vertex-2023-10-16"
+_VERTEX_PROVIDERS = frozenset({"vertex", "vertex_meta"})
 _vertex_credentials: Any = None
 _vertex_auth_lock: asyncio.Lock | None = None
 
@@ -100,15 +99,6 @@ def _build_vertex_url(project_id: str, location: str = "global") -> str:
     return (
         f"https://{host}/v1/projects/{project_id}/locations/{loc}"
         "/endpoints/openapi/chat/completions"
-    )
-
-
-def _build_vertex_anthropic_url(project_id: str, location: str, model_id: str) -> str:
-    loc = (location or "global").strip() or "global"
-    host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
-    return (
-        f"https://{host}/v1/projects/{project_id}/locations/{loc}"
-        f"/publishers/anthropic/models/{model_id}:rawPredict"
     )
 
 
@@ -298,190 +288,6 @@ def _responses_to_openai_response(data: dict[str, Any], model_id: str) -> dict[s
     }
 
 
-def _openai_part_to_anthropic_block(part: Any) -> dict[str, Any] | None:
-    if isinstance(part, str):
-        return {"type": "text", "text": part} if part else None
-    if not isinstance(part, dict):
-        return None
-    ptype = part.get("type")
-    if ptype == "text":
-        txt = str(part.get("text") or "")
-        return {"type": "text", "text": txt} if txt else None
-    if ptype == "image_url" or "image_url" in part:
-        img = part.get("image_url")
-        url = img.get("url") if isinstance(img, dict) else str(img or "")
-        if not url:
-            return None
-        if url.startswith("data:") and ";base64," in url:
-            header, b64 = url.split(";base64,", 1)
-            media_type = header[5:] or "image/png"
-            return {
-                "type": "image",
-                "source": {"type": "base64", "media_type": media_type, "data": b64},
-            }
-        return {"type": "image", "source": {"type": "url", "url": url}}
-    if "text" in part:
-        txt = str(part["text"] or "")
-        return {"type": "text", "text": txt} if txt else None
-    return None
-
-
-def _openai_to_anthropic_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """Translate an OpenAI chat/completions payload to Vertex Anthropic rawPredict format."""
-    model_id = str(payload.get("model") or "")
-    system_parts: list[str] = []
-    messages: list[dict[str, Any]] = []
-
-    def _append_msg(role: str, blocks: list[dict[str, Any]]) -> None:
-        if not blocks:
-            return
-        if messages and messages[-1]["role"] == role:
-            messages[-1]["content"].extend(blocks)
-        else:
-            messages.append({"role": role, "content": blocks})
-
-    for msg in payload.get("messages") or []:
-        if not isinstance(msg, dict):
-            continue
-        role = msg.get("role")
-        content = msg.get("content")
-
-        if role == "system":
-            if isinstance(content, str) and content.strip():
-                system_parts.append(content)
-            elif isinstance(content, list):
-                for p in content:
-                    if isinstance(p, dict) and p.get("text"):
-                        system_parts.append(str(p["text"]))
-            continue
-
-        if role == "tool":
-            tool_block = {
-                "type": "tool_result",
-                "tool_use_id": str(msg.get("tool_call_id") or "tool_call"),
-                "content": str(content or ""),
-            }
-            _append_msg("user", [tool_block])
-            continue
-
-        blocks: list[dict[str, Any]] = []
-        if isinstance(content, str):
-            if content:
-                blocks.append({"type": "text", "text": content})
-        elif isinstance(content, list):
-            for p in content:
-                blk = _openai_part_to_anthropic_block(p)
-                if blk is not None:
-                    blocks.append(blk)
-
-        if role == "assistant" and msg.get("tool_calls"):
-            for tc in msg["tool_calls"]:
-                if not isinstance(tc, dict):
-                    continue
-                fn = tc.get("function") or {}
-                raw_args = fn.get("arguments")
-                if isinstance(raw_args, dict):
-                    parsed_args = raw_args
-                elif isinstance(raw_args, str) and raw_args.strip():
-                    try:
-                        parsed_args = json.loads(raw_args)
-                    except Exception:
-                        parsed_args = {}
-                else:
-                    parsed_args = {}
-                blocks.append(
-                    {
-                        "type": "tool_use",
-                        "id": str(tc.get("id") or f"call_{len(blocks)}"),
-                        "name": str(fn.get("name") or ""),
-                        "input": parsed_args if isinstance(parsed_args, dict) else {},
-                    }
-                )
-
-        if role in ("user", "assistant"):
-            _append_msg(role, blocks)
-
-    max_tokens = int(payload.get("max_completion_tokens") or payload.get("max_tokens") or 8192)
-    body: dict[str, Any] = {
-        "anthropic_version": _VERTEX_ANTHROPIC_VERSION,
-        "max_tokens": max(1, min(max_tokens, 8192)),
-        "messages": messages,
-    }
-    if system_parts:
-        body["system"] = "\n\n".join(system_parts)
-    if payload.get("temperature") is not None:
-        body["temperature"] = payload["temperature"]
-    if payload.get("top_p") is not None:
-        body["top_p"] = payload["top_p"]
-
-    if payload.get("tools"):
-        anth_tools = []
-        for t in payload["tools"]:
-            if not isinstance(t, dict) or t.get("type") != "function":
-                continue
-            fn = t.get("function") or {}
-            anth_tools.append(
-                {
-                    "name": str(fn.get("name") or ""),
-                    "description": str(fn.get("description") or ""),
-                    "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
-                }
-            )
-        if anth_tools:
-            body["tools"] = anth_tools
-
-    return model_id, body
-
-
-def _anthropic_to_openai_response(data: dict[str, Any], model_id: str) -> dict[str, Any]:
-    """Translate a Vertex Anthropic rawPredict response into OpenAI chat/completions shape."""
-    text_parts: list[str] = []
-    tool_calls: list[dict[str, Any]] = []
-    for blk in data.get("content") or []:
-        if not isinstance(blk, dict):
-            continue
-        btype = blk.get("type")
-        if btype == "text":
-            text_parts.append(str(blk.get("text") or ""))
-        elif btype == "tool_use":
-            tool_calls.append(
-                {
-                    "id": str(blk.get("id") or f"call_{len(tool_calls)}"),
-                    "type": "function",
-                    "function": {
-                        "name": str(blk.get("name") or ""),
-                        "arguments": json.dumps(blk.get("input") or {}),
-                    },
-                }
-            )
-
-    stop_map = {
-        "end_turn": "stop",
-        "stop_sequence": "stop",
-        "max_tokens": "length",
-        "tool_use": "tool_calls",
-    }
-    finish_reason = stop_map.get(str(data.get("stop_reason") or ""), "stop")
-    message: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts)}
-    if tool_calls:
-        message["tool_calls"] = tool_calls
-
-    usage = data.get("usage") or {}
-    uncached_in = int(usage.get("input_tokens") or 0)
-    cached_in = int(usage.get("cache_read_input_tokens") or 0)
-    out_tokens = int(usage.get("output_tokens") or 0)
-    return {
-        "id": data.get("id") or "",
-        "model": model_id,
-        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
-        "usage": {
-            "prompt_tokens": uncached_in + cached_in,
-            "completion_tokens": out_tokens,
-            "prompt_tokens_details": {"cached_tokens": cached_in},
-        },
-    }
-
-
 def _refresh_vertex_token_sync() -> str:
     """Resolve and refresh ADC token synchronously (called via asyncio.to_thread)."""
     global _vertex_credentials
@@ -540,17 +346,6 @@ PROVIDERS: dict[str, dict[str, Any]] = {
         "project_id": getattr(config, "VERTEX_PROJECT_ID", ""),
         "location": getattr(config, "VERTEX_LOCATION", "global"),
         "auth": "adc",
-    },
-    "vertex_anthropic": {
-        "url": _build_vertex_anthropic_url(
-            getattr(config, "VERTEX_PROJECT_ID", ""),
-            getattr(config, "VERTEX_LOCATION", "global"),
-            "{model}",
-        ),
-        "project_id": getattr(config, "VERTEX_PROJECT_ID", ""),
-        "location": getattr(config, "VERTEX_LOCATION", "global"),
-        "auth": "adc",
-        "protocol": "anthropic_raw_predict",
     },
     "vertex_meta": {
         "url": _build_vertex_meta_url(
@@ -771,21 +566,12 @@ async def _post(
 
     session = await get_session()
     protocol = cfg.get("protocol")
-    if protocol == "anthropic_raw_predict":
-        model_id, request_body = _openai_to_anthropic_payload(payload)
-        target_url = url_override or _build_vertex_anthropic_url(
-            cfg.get("project_id", ""),
-            cfg.get("location", "global"),
-            model_id,
-        )
-    elif protocol == "meta_responses":
-        model_id = str(payload.get("model") or "")
+    model_id = str(payload.get("model") or "")
+    target_url = url_override or cfg["url"]
+    if protocol == "meta_responses":
         request_body = _openai_to_responses_payload(payload)
-        target_url = url_override or cfg["url"]
     else:
-        model_id = str(payload.get("model") or "")
         request_body = payload
-        target_url = url_override or cfg["url"]
 
     async with session.post(
         target_url, headers=headers, json=request_body, timeout=aiohttp.ClientTimeout(total=timeout)
@@ -795,8 +581,6 @@ async def _post(
             raise _parse_client_error(resp.status, body, headers=resp.headers)
         resp.raise_for_status()
         data = await resp.json()
-        if protocol == "anthropic_raw_predict":
-            return _anthropic_to_openai_response(data, model_id)
         if protocol == "meta_responses":
             return _responses_to_openai_response(data, model_id)
         return data

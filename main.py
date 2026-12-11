@@ -56,7 +56,9 @@ from systems.ai.providers import (
 from systems.ai.agent import run_agent_loop
 from systems.ai.functions.tools_schema import AGENT_TOOLS
 from systems.ai.prompts import (
+    attach_turn_context,
     build_system_message,
+    build_turn_context,
     format_speaker_message,
     resolve_enabled_tool_names,
     sanitize_prompt_field,
@@ -122,23 +124,38 @@ async def initialize_database():
     print("✅ Database ready!")
 
 
-async def build_contextual_system_message(
-    user: discord.User,
+LONG_CONTEXT_TOOL_STABILITY_MESSAGES = 4
+LONG_CONTEXT_TOOL_STABILITY_CHARS = 2000
+
+
+def _is_long_context(conversation_history: list[dict] | None) -> bool:
+    """Return True when history is large enough that keeping AGENT_TOOLS stable preserves prefix cache."""
+    if not conversation_history:
+        return False
+    if len(conversation_history) >= LONG_CONTEXT_TOOL_STABILITY_MESSAGES:
+        return True
+    total_chars = sum(
+        len(str(m.get("content") or "")) for m in conversation_history if isinstance(m, dict)
+    )
+    return total_chars >= LONG_CONTEXT_TOOL_STABILITY_CHARS
+
+
+async def build_contextual_turn_context(
+    user: discord.User | None,
     channel,
     guild=None,
     *,
-    enabled_tools=None,
     user_params=None,
-):
+) -> str:
     if user is None:
-        return build_system_message(enabled_tools=enabled_tools, mode="chat")
+        return build_turn_context(mode="chat")
 
     if user_params is None:
         user_params = await get_user_ai_params(str(user.id)) or {}
 
     is_dm = isinstance(channel, discord.DMChannel)
     user_name = getattr(user, "display_name", None) or getattr(user, "name", None)
-    return build_system_message(
+    return build_turn_context(
         user_name=user_name if isinstance(user_name, str) else None,
         is_dm=is_dm,
         guild_name=getattr(guild, "name", None) if guild else None,
@@ -146,7 +163,6 @@ async def build_contextual_system_message(
         member_count=getattr(guild, "member_count", None) if guild else None,
         user_persona=user_params.get("user_persona", ""),
         ai_persona=user_params.get("ai_persona", ""),
-        enabled_tools=enabled_tools,
         mode="chat",
     )
 
@@ -469,8 +485,10 @@ async def _generate_response_inner(
     if (
         user_params_copy.get("tooling", "Auto") == "Auto"
         and routing_hints.get("needs_tools") is False
+        and not _is_long_context(conversation_history)
     ):
-        # Skip tool schemas when the decision router is confident no external tools are needed.
+        # Skip tool schemas on short turns when the decision router is confident no tools are needed.
+        # In long context, keep AGENT_TOOLS stable so the prefix cache stays warm across turns.
         user_params_copy["tooling"] = "False"
     if str(user_params_copy.get("reasoning", "none")).lower() == "auto" and routing_hints.get(
         "suggested_reasoning"
@@ -482,11 +500,11 @@ async def _generate_response_inner(
         if chosen_model.get("tools")
         else []
     )
-    system_msg = await build_contextual_system_message(
+    system_msg = build_system_message(enabled_tools=effective_tools, mode="chat")
+    turn_ctx = await build_contextual_turn_context(
         user,
         channel,
         guild,
-        enabled_tools=effective_tools,
         user_params=user_params,
     )
 
@@ -514,6 +532,11 @@ async def _generate_response_inner(
                 messages[-1] = {"role": "user", "content": text_turn}
             else:
                 messages.append({"role": "user", "content": text_turn})
+
+    if messages and messages[-1]["role"] == "user":
+        messages[-1] = attach_turn_context(messages[-1], turn_ctx)
+    elif turn_ctx:
+        messages.append({"role": "user", "content": turn_ctx})
 
     # for streaming requests without tools
     is_dm = isinstance(channel, discord.DMChannel)

@@ -183,7 +183,7 @@ async def test_graceful_fallbacks_for_chat_images_sandbox_and_mcp(fresh_db):
             user_id=uid,
         )
     assert len(posted_providers) == 1
-    assert posted_providers[0] not in ("vertex", "vertex_anthropic", "vertex_meta")
+    assert posted_providers[0] not in ("vertex", "vertex_meta")
     assert "gemini-3.5-flash" != model_used and not model_used.startswith("google/gemini-3.5-flash")
     assert resp["choices"][0]["message"]["content"] == "free fallback ok"
 
