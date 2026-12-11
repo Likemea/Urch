@@ -1,8 +1,11 @@
 # systems/bot/commands/ask.py
+import time
+
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from systems.ai.devlog import ai_request_context, log_reply, log_request_start
 from systems.ai.prompts import build_system_message
 from systems.ai.providers import FALLBACK_MODEL_KEY, MODELS, call_provider
 from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
@@ -44,17 +47,29 @@ async def generate_response(prompt, user_id, *, user=None, channel=None, guild=N
         "max_completion_tokens": 4096,
     }
 
+    t0 = time.perf_counter()
     try:
-        data, _ = await call_provider(
+        data, model_used = await call_provider(
             FALLBACK_MODEL_KEY,
             payload,
             feature="ask",
             user_id=str(user_id) if user_id is not None else None,
         )
         response = data["choices"][0]["message"]["content"].strip()
-        print(response)
+        log_reply(
+            model_id=str(model_used or MODELS[FALLBACK_MODEL_KEY]["id"]),
+            status="ok",
+            response_text=response,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
         return response
     except Exception as e:
+        log_reply(
+            model_id=MODELS[FALLBACK_MODEL_KEY]["id"],
+            status="error",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            error=str(e),
+        )
         return f"⚠️ Unexpected error: {str(e)}"
 
 
@@ -92,37 +107,49 @@ class AskCommand(commands.Cog):
 
         await interaction.response.defer(thinking=True)
 
-        safeguard_func = getattr(self.bot, "check_safeguard", check_safeguard)
-        pre_result = await evaluate_safeguard(safeguard_func, [], prompt, "", fail_closed=False)
-        if is_unsafe_verdict(pre_result):
-            await interaction.followup.send(
-                _format_safeguard_block(pre_result), allowed_mentions=NO_MENTIONS
+        with ai_request_context(
+            user_id=user_id,
+            guild_id=getattr(interaction.guild, "id", None),
+            channel_id=getattr(interaction.channel, "id", None),
+        ):
+            log_request_start(
+                feature="ask",
+                user_id=user_id,
+                guild_id=getattr(interaction.guild, "id", None),
+                channel_id=getattr(interaction.channel, "id", None),
+                prompt=prompt,
             )
-            return
+            safeguard_func = getattr(self.bot, "check_safeguard", check_safeguard)
+            pre_result = await evaluate_safeguard(safeguard_func, [], prompt, "", fail_closed=False)
+            if is_unsafe_verdict(pre_result):
+                await interaction.followup.send(
+                    _format_safeguard_block(pre_result), allowed_mentions=NO_MENTIONS
+                )
+                return
 
-        response = await generate_response(
-            prompt,
-            user_id,
-            user=interaction.user,
-            channel=interaction.channel,
-            guild=interaction.guild,
-        )
-
-        safeguard_result = await evaluate_safeguard(
-            safeguard_func, [], prompt, response, fail_closed=False
-        )
-        if is_unsafe_verdict(safeguard_result):
-            await interaction.followup.send(
-                _format_safeguard_block(safeguard_result), allowed_mentions=NO_MENTIONS
+            response = await generate_response(
+                prompt,
+                user_id,
+                user=interaction.user,
+                channel=interaction.channel,
+                guild=interaction.guild,
             )
-            return
 
-        if len(response) > 1900:
-            chunks = [response[i : i + 1900] for i in range(0, len(response), 1900)]
-            for chunk in chunks:
-                await interaction.followup.send(chunk, allowed_mentions=NO_MENTIONS)
-        else:
-            await interaction.followup.send(response, allowed_mentions=NO_MENTIONS)
+            safeguard_result = await evaluate_safeguard(
+                safeguard_func, [], prompt, response, fail_closed=False
+            )
+            if is_unsafe_verdict(safeguard_result):
+                await interaction.followup.send(
+                    _format_safeguard_block(safeguard_result), allowed_mentions=NO_MENTIONS
+                )
+                return
+
+            if len(response) > 1900:
+                chunks = [response[i : i + 1900] for i in range(0, len(response), 1900)]
+                for chunk in chunks:
+                    await interaction.followup.send(chunk, allowed_mentions=NO_MENTIONS)
+            else:
+                await interaction.followup.send(response, allowed_mentions=NO_MENTIONS)
 
 
 async def setup(bot):

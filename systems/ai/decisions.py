@@ -13,6 +13,7 @@ from typing import Any
 import aiohttp
 
 from systems.ai.catalog import catalog
+from systems.ai.devlog import log_decision
 from systems.ai.providers import PROVIDERS, _parse_client_error, get_session
 from systems.ai.usage import usage_tracker
 
@@ -240,6 +241,7 @@ async def decide_route(
         ),
     }
 
+    t0 = time.perf_counter()
     resp = await create_decision(
         state,
         questions,
@@ -247,6 +249,7 @@ async def decide_route(
         feature="router",
         user_id=user_id,
     )
+    latency_ms = (time.perf_counter() - t0) * 1000.0
     answers = resp.get("answers", {})
     model_ans = answers.get("model") or {}
     tools_ans = answers.get("needs_tools") or {}
@@ -263,12 +266,24 @@ async def decide_route(
             raise ValueError(f"Decision router returned unknown key: {chosen_key!r}")
 
     tools_prob = float(tools_ans.get("noul", 0.5))
+    confidence = float(model_ans.get("confidence", 0.0))
+    needs_tools = tools_prob >= TOOLS_NEEDED_THRESHOLD
+    suggested_reasoning = _score_to_reasoning(comp_ans)
+    decision_model = str(resp.get("model") or "decision")
+    log_decision(
+        decision_model=decision_model,
+        pick=chosen_key,
+        effort=suggested_reasoning,
+        needs_tools=needs_tools,
+        confidence=confidence,
+        latency_ms=latency_ms,
+    )
     return {
         "model_key": chosen_key,
-        "confidence": float(model_ans.get("confidence", 0.0)),
-        "needs_tools": tools_prob >= TOOLS_NEEDED_THRESHOLD,
+        "confidence": confidence,
+        "needs_tools": needs_tools,
         "tools_prob": tools_prob,
-        "suggested_reasoning": _score_to_reasoning(comp_ans),
+        "suggested_reasoning": suggested_reasoning,
         "decision_model": resp.get("model"),
     }
 

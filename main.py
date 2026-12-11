@@ -8,6 +8,7 @@ try:
 except ImportError:
     pass
 import asyncio
+from contextlib import nullcontext
 import json
 import os
 import time
@@ -36,6 +37,13 @@ from systems.game.biomes import check_and_advance_biome
 from systems.ai.catalog import catalog, is_model_healthy
 from systems.ai.cloud_sandbox import cloud_sandbox_manager
 from systems.ai.decisions import decide_route
+from systems.ai.devlog import (
+    ai_request_context,
+    current_req_id,
+    log_reply,
+    log_request_start,
+    log_route,
+)
 from systems.ai.quota import compute_quota, format_exhausted_notice, format_warning_footer
 from systems.ai.providers import (
     FALLBACK_MODEL_KEY,
@@ -212,8 +220,7 @@ async def _route_with_hints(user_prompt, history=None, user_params=None, image_u
             if resolved and resolved in MODELS:
                 entry = MODELS[resolved]
                 if (not image_url or entry.get("vision")) and is_model_healthy(entry):
-                    print(f"User preferred model: {resolved}")
-                    return entry, {}
+                    return entry, {"route_source": "manual"}
                 if image_url and not entry.get("vision"):
                     print(
                         f"User preferred model '{preferred}' does not support vision; routing to vision model."
@@ -232,7 +239,7 @@ async def _route_with_hints(user_prompt, history=None, user_params=None, image_u
     if not candidates:
         fallback_keys = catalog.get_fallback_chain(require_vision=bool(image_url))
         fb = MODELS.get(fallback_keys[0]) if fallback_keys else MODELS[FALLBACK_MODEL_KEY]
-        return fb, {}
+        return fb, {"route_source": "fallback"}
 
     # Stage 1: FREE Pollinations Decision Model (/alpha/decisions)
     try:
@@ -246,6 +253,7 @@ async def _route_with_hints(user_prompt, history=None, user_params=None, image_u
         chosen = candidates.get(dec["model_key"])
         if chosen and (not image_url or chosen.get("vision")):
             return chosen, {
+                "route_source": "decision",
                 "needs_tools": dec.get("needs_tools", True),
                 "suggested_reasoning": dec.get("suggested_reasoning"),
                 "confidence": dec.get("confidence"),
@@ -302,11 +310,11 @@ async def _route_with_hints(user_prompt, history=None, user_params=None, image_u
             else MODELS[default_key]
         )
         if image_url and not chosen.get("vision"):
-            return MODELS[default_key], {}
-        return chosen, {}
+            return MODELS[default_key], {"route_source": "groq_fallback"}
+        return chosen, {"route_source": "groq_fallback"}
     except Exception as e:
         print(f"Router error: {e}")
-        return MODELS[default_key], {}
+        return MODELS[default_key], {"route_source": "default_fallback"}
 
 
 async def choose_model(user_prompt, history=None, user_params=None, image_url=None):
@@ -318,6 +326,50 @@ async def choose_model(user_prompt, history=None, user_params=None, image_url=No
 
 
 async def generate_response(
+    prompt,
+    conversation_history,
+    user_id,
+    image_url=None,
+    user=None,
+    channel=None,
+    guild=None,
+    stream=False,
+    message_obj=None,
+    status_message=None,
+):
+    req_ctx = (
+        nullcontext()
+        if current_req_id.get()
+        else ai_request_context(
+            user_id=user_id,
+            guild_id=getattr(guild, "id", None),
+            channel_id=getattr(channel, "id", None),
+        )
+    )
+    with req_ctx:
+        log_request_start(
+            feature="chat",
+            user_id=user_id,
+            guild_id=getattr(guild, "id", None),
+            channel_id=getattr(channel, "id", None),
+            prompt=prompt,
+            has_image=bool(image_url),
+        )
+        return await _generate_response_inner(
+            prompt,
+            conversation_history,
+            user_id,
+            image_url=image_url,
+            user=user,
+            channel=channel,
+            guild=guild,
+            stream=stream,
+            message_obj=message_obj,
+            status_message=status_message,
+        )
+
+
+async def _generate_response_inner(
     prompt,
     conversation_history,
     user_id,
@@ -370,6 +422,7 @@ async def generate_response(
         }
 
     chosen_key = next((k for k, v in MODELS.items() if v is chosen_model), FALLBACK_MODEL_KEY)
+    route_source = str(routing_hints.get("route_source") or "auto")
     quota_notice: str | None = None
     if chosen_model.get("access_tier") not in ("free", "external"):
         user_allowed, q_status = await compute_quota.can_use_metered(str(user_id))
@@ -383,14 +436,18 @@ async def generate_response(
             )
             chosen_key = fb_keys[0] if fb_keys else FALLBACK_MODEL_KEY
             chosen_model = MODELS[chosen_key]
+            route_source = "quota_fallback"
             quota_notice = format_exhausted_notice(q_status, fallback_label="using free model")
             print(
                 f"[Quota] User {user_id} hit {q_status.get('limiting_window')} cap; "
                 f"falling back to {chosen_model['id']}."
             )
 
-    print(
-        f"Picked model: {chosen_model['id']} (key={chosen_key}, provider={chosen_model['provider']})"
+    log_route(
+        source=route_source,
+        key=chosen_key,
+        model_id=chosen_model["id"],
+        provider=chosen_model["provider"],
     )
 
     # Authoritative, consuming check against the chosen model's tier.
@@ -489,6 +546,25 @@ async def generate_response(
     result = await run_agent_loop(
         chosen_key, messages, user_params_copy, status_message=status_message, bot=bot
     )
+    if isinstance(result, dict):
+        status = (
+            "stopped"
+            if result.get("stopped")
+            else (
+                "error" if result.get("error") else ("blocked" if result.get("blocked") else "ok")
+            )
+        )
+        tool_counts = result.get("tool_counts") or {}
+        elapsed_s = result.get("elapsed")
+        log_reply(
+            model_id=str(result.get("model_used") or chosen_model["id"]),
+            status=status,
+            response_text=str(result.get("raw_response") or ""),
+            files=len(result.get("files") or []),
+            tools=list(tool_counts.keys()) if isinstance(tool_counts, dict) else None,
+            latency_ms=float(elapsed_s) * 1000.0 if elapsed_s is not None else None,
+            error=str(result.get("error")) if result.get("error") else None,
+        )
     if isinstance(result, dict) and not result.get("error") and not result.get("blocked"):
         if quota_notice is None:
             post_status = await compute_quota.get_status(str(user_id))
@@ -845,98 +921,113 @@ async def on_message(message):
 
                 status_msg = await send_status(message.channel, "<:urch:1441878088332869783>")
 
-                response = await generate_response(
-                    prompt,
-                    messages_copy,
-                    user_id_str,
-                    image_url=image_url,
-                    user=message.author,
-                    channel=message.channel,
-                    guild=message.guild,
-                    stream=False,
-                    message_obj=message,
-                    status_message=status_msg,
-                )
-
-                if response and "raw_response" in response:
-                    raw = response["raw_response"]
-                    trace_footer = response.get("trace_footer") or ""
-                    rendered = (
-                        f"{raw.rstrip()}\n\n{trace_footer}"
-                        if (raw and trace_footer)
-                        else (raw or trace_footer)
+                with ai_request_context(
+                    user_id=user_id_str,
+                    guild_id=guild_id,
+                    channel_id=channel_id,
+                ):
+                    response = await generate_response(
+                        prompt,
+                        messages_copy,
+                        user_id_str,
+                        image_url=image_url,
+                        user=message.author,
+                        channel=message.channel,
+                        guild=message.guild,
+                        stream=False,
+                        message_obj=message,
+                        status_message=status_msg,
                     )
-                    files_to_send = response.get("files", [])
 
-                    if response.get("stopped"):
-                        await reply_via_status(
-                            status_msg, message.channel, rendered or "⏹️ Stopped."
+                    if response and "raw_response" in response:
+                        raw = response["raw_response"]
+                        trace_footer = response.get("trace_footer") or ""
+                        rendered = (
+                            f"{raw.rstrip()}\n\n{trace_footer}"
+                            if (raw and trace_footer)
+                            else (raw or trace_footer)
                         )
-                        return
+                        files_to_send = response.get("files", [])
 
-                    blocked = bool(response.get("blocked"))
-                    if not blocked:
-                        recent_context = messages_copy[-5:-1] if len(messages_copy) > 1 else []
-                        safeguard_result = await evaluate_safeguard(
-                            check_safeguard, recent_context, prompt, raw, fail_closed=False
-                        )
-                        blocked = is_unsafe_verdict(safeguard_result)
+                        if response.get("stopped"):
+                            await reply_via_status(
+                                status_msg, message.channel, rendered or "⏹️ Stopped."
+                            )
+                            return
 
-                    if blocked:
-                        warning_text = "Sorry, something went wrong. Please try again."
+                        blocked = bool(response.get("blocked"))
+                        if not blocked:
+                            recent_context = messages_copy[-5:-1] if len(messages_copy) > 1 else []
+                            safeguard_result = await evaluate_safeguard(
+                                check_safeguard, recent_context, prompt, raw, fail_closed=False
+                            )
+                            blocked = is_unsafe_verdict(safeguard_result)
 
-                        sent_ids = await reply_via_status(status_msg, message.channel, warning_text)
+                        if blocked:
+                            warning_text = "Sorry, something went wrong. Please try again."
 
-                        await append_message_for_context(
-                            user_id_str,
-                            is_dm,
-                            "assistant",
-                            warning_text,
-                            guild_id,
-                            channel_id=channel_id,
-                            message_ids=sent_ids,
-                            author_id=user_id_str,
-                        )
-                        return
+                            sent_ids = await reply_via_status(
+                                status_msg, message.channel, warning_text
+                            )
 
-                    if files_to_send:
-                        if status_msg:
-                            try:
-                                await status_msg.delete()
-                            except Exception:
-                                pass
-                        sent_msgs = await send_long_message(
-                            message.channel,
-                            content=rendered,
-                            reference=message,
-                            mention_author=False,
-                            files=files_to_send,
-                        )
-                        sent_ids = [m.id for m in sent_msgs]
-                    else:
-                        chunks = split_message(rendered)
-                        if not chunks:
-                            chunks = ["*(Empty response)*"]
-                        try:
+                            await append_message_for_context(
+                                user_id_str,
+                                is_dm,
+                                "assistant",
+                                warning_text,
+                                guild_id,
+                                channel_id=channel_id,
+                                message_ids=sent_ids,
+                                author_id=user_id_str,
+                            )
+                            return
+
+                        if files_to_send:
                             if status_msg:
                                 try:
-                                    await status_msg.edit(
-                                        content=chunks[0],
-                                        view=None,
-                                        allowed_mentions=NO_MENTIONS,
+                                    await status_msg.delete()
+                                except Exception:
+                                    pass
+                            sent_msgs = await send_long_message(
+                                message.channel,
+                                content=rendered,
+                                reference=message,
+                                mention_author=False,
+                                files=files_to_send,
+                            )
+                            sent_ids = [m.id for m in sent_msgs]
+                        else:
+                            chunks = split_message(rendered)
+                            if not chunks:
+                                chunks = ["*(Empty response)*"]
+                            try:
+                                if status_msg:
+                                    try:
+                                        await status_msg.edit(
+                                            content=chunks[0],
+                                            view=None,
+                                            allowed_mentions=NO_MENTIONS,
+                                        )
+                                    except TypeError:
+                                        await status_msg.edit(
+                                            content=chunks[0], allowed_mentions=NO_MENTIONS
+                                        )
+                                    sent_msgs = [status_msg]
+                                    for chunk in chunks[1:]:
+                                        extra_msg = await message.channel.send(
+                                            content=chunk, allowed_mentions=NO_MENTIONS
+                                        )
+                                        sent_msgs.append(extra_msg)
+                                    sent_ids = [m.id for m in sent_msgs]
+                                else:
+                                    sent_msgs = await send_long_message(
+                                        message.channel,
+                                        content=rendered,
+                                        reference=message,
+                                        mention_author=False,
                                     )
-                                except TypeError:
-                                    await status_msg.edit(
-                                        content=chunks[0], allowed_mentions=NO_MENTIONS
-                                    )
-                                sent_msgs = [status_msg]
-                                for chunk in chunks[1:]:
-                                    extra_msg = await message.channel.send(
-                                        content=chunk, allowed_mentions=NO_MENTIONS
-                                    )
-                                    sent_msgs.append(extra_msg)
-                                sent_ids = [m.id for m in sent_msgs]
-                            else:
+                                    sent_ids = [m.id for m in sent_msgs]
+                            except Exception:
                                 sent_msgs = await send_long_message(
                                     message.channel,
                                     content=rendered,
@@ -944,30 +1035,22 @@ async def on_message(message):
                                     mention_author=False,
                                 )
                                 sent_ids = [m.id for m in sent_msgs]
-                        except Exception:
-                            sent_msgs = await send_long_message(
-                                message.channel,
-                                content=rendered,
-                                reference=message,
-                                mention_author=False,
-                            )
-                            sent_ids = [m.id for m in sent_msgs]
 
-                    await append_message_for_context(
-                        user_id_str,
-                        is_dm,
-                        "assistant",
-                        raw,
-                        guild_id,
-                        channel_id=channel_id,
-                        message_ids=sent_ids,
-                        author_id=user_id_str,
-                    )
-                    return
+                        await append_message_for_context(
+                            user_id_str,
+                            is_dm,
+                            "assistant",
+                            raw,
+                            guild_id,
+                            channel_id=channel_id,
+                            message_ids=sent_ids,
+                            author_id=user_id_str,
+                        )
+                        return
 
-                if response and "error" in response:
-                    err = response["error"]
-                    await reply_via_status(status_msg, message.channel, err)
+                    if response and "error" in response:
+                        err = response["error"]
+                        await reply_via_status(status_msg, message.channel, err)
                     # Deliberately do not append error responses to conversation history
                     return
 

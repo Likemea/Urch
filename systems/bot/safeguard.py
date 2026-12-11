@@ -11,9 +11,11 @@ import inspect
 import json
 import re
 import secrets
+import time
 from typing import Any
 
 from systems.ai.decisions import _sample_text
+from systems.ai.devlog import log_safeguard
 from systems.ai.providers import call_model_direct
 
 _SAFEGUARD_CAPS = {"reasoning_effort": True, "tools": False, "response_format": True}
@@ -224,9 +226,11 @@ async def check_safeguard(
     """Evaluate input and output for safety violations with Qwen3Guard primary and Groq fallback."""
     errors: list[str] = []
     has_model_output = bool(str(model_output or "").strip())
+    phase = "output" if has_model_output else "input"
 
     # Stage 1: FREE Pollinations qwen/qwen3guard-gen-8b (native moderation format)
     qwen_payload = _build_qwen3guard_payload(conversation_context, user_input, model_output)
+    t0 = time.perf_counter()
     try:
         resp = await call_model_direct(
             "pollinations",
@@ -237,12 +241,22 @@ async def check_safeguard(
             feature="safeguard",
         )
         content = resp["choices"][0]["message"]["content"]
-        return _parse_qwen3guard_output(content, has_model_output=has_model_output)
+        parsed = _parse_qwen3guard_output(content, has_model_output=has_model_output)
+        log_safeguard(
+            phase=phase,
+            stage="qwen3guard",
+            verdict=str(parsed.get("verdict", "safe")),
+            policy=str(parsed.get("violated_policy", "None")),
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            reasoning=parsed.get("reasoning"),
+        )
+        return parsed
     except Exception as e1:
         errors.append(f"qwen3guard:{e1}")
         print(f"Primary safeguard error (Pollinations Qwen3Guard): {e1}. Trying Groq...")
 
     # Stage 2: Groq openai/gpt-oss-safeguard-20b (JSON classifier fallback)
+    t1 = time.perf_counter()
     try:
         groq_payload = _build_legacy_eval_payload(conversation_context, user_input, model_output)
         groq_payload["response_format"] = {"type": "json_object"}
@@ -257,10 +271,27 @@ async def check_safeguard(
             feature="safeguard",
         )
         content = resp["choices"][0]["message"]["content"]
-        return _parse_safeguard_json(content)
+        parsed = _parse_safeguard_json(content)
+        log_safeguard(
+            phase=phase,
+            stage="groq_fallback",
+            verdict=str(parsed.get("verdict", "safe")),
+            policy=str(parsed.get("violated_policy", "None")),
+            latency_ms=(time.perf_counter() - t1) * 1000.0,
+            reasoning=parsed.get("reasoning"),
+        )
+        return parsed
     except Exception as e2:
         errors.append(f"groq:{e2}")
         print(f"Secondary safeguard error (Groq): {e2}")
+        fallback_verdict = "unsafe_input" if fail_closed else "safe"
+        log_safeguard(
+            phase=phase,
+            stage="error",
+            verdict=fallback_verdict,
+            policy="Safeguard Unavailable" if fail_closed else "None",
+            latency_ms=(time.perf_counter() - t1) * 1000.0,
+        )
         if fail_closed:
             return {
                 "verdict": "unsafe_input",

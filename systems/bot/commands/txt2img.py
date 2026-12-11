@@ -4,6 +4,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from systems.ai.catalog import DEFAULT_IMAGE_MODEL, catalog, is_model_healthy
+from systems.ai.devlog import ai_request_context, log_request_start
 from systems.ai.functions.image_gen import VALID_NANO_BANANA_ASPECT_RATIOS, generate_image
 from systems.ai.providers import IMAGE_MODELS
 from systems.ai.quota import compute_quota, format_exhausted_notice
@@ -79,75 +80,88 @@ class Txt2ImgCommand(commands.Cog):
 
         await interaction.response.defer(thinking=True)
 
-        safeguard_func = getattr(self.bot, "check_safeguard", check_safeguard)
-        try:
-            safeguard_result = await safeguard_func([], prompt, "")
-            verdict = safeguard_result.get("verdict", "safe").lower()
-            if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-                reason = safeguard_result.get("reasoning", "No specific reason provided.")
-                policy = safeguard_result.get("violated_policy", "General Safety Policy")
-                msg = (
-                    f"🛡️ **Safeguard Block ({verdict})**\n"
-                    f"- **Reason**: {reason}\n"
-                    f"- **Violated Policy**: {policy}"
-                )
-                await interaction.followup.send(msg)
-                return
-        except Exception as e:
-            print(f"[txt2img] Safeguard check error: {e}")
-
-        try:
-            resolved = catalog.resolve_image_entry(model)
-            quota_notice: str | None = None
-            if resolved.get("access_tier") not in ("free", "external"):
-                user_allowed, q_status = await compute_quota.can_use_metered(user_id)
-                if not user_allowed:
-                    resolved = catalog.resolve_image_entry(DEFAULT_IMAGE_MODEL)
-                    quota_notice = format_exhausted_notice(
-                        q_status, fallback_label=f"using {resolved['disp']}"
-                    )
-                elif (
-                    resolved.get("provider") == "vertex" and await usage_tracker.is_vertex_capped()
-                ):
-                    resolved = catalog.resolve_image_entry(DEFAULT_IMAGE_MODEL)
-                    quota_notice = f"Monthly Vertex cap reached • using {resolved['disp']}"
-
-            ratio_val = aspect_ratio.value if aspect_ratio else None
-            file = await generate_image(
-                prompt=prompt,
-                model=resolved["id"],
-                width=width,
-                height=height,
-                seed=seed,
-                enhance=enhance,
-                aspect_ratio=ratio_val,
-                user_id=user_id,
+        with ai_request_context(
+            user_id=user_id,
+            guild_id=getattr(interaction.guild, "id", None),
+            channel_id=getattr(interaction.channel, "id", None),
+        ):
+            log_request_start(
                 feature="txt2img",
+                user_id=user_id,
+                guild_id=getattr(interaction.guild, "id", None),
+                channel_id=getattr(interaction.channel, "id", None),
+                prompt=prompt,
             )
+            safeguard_func = getattr(self.bot, "check_safeguard", check_safeguard)
+            try:
+                safeguard_result = await safeguard_func([], prompt, "")
+                verdict = safeguard_result.get("verdict", "safe").lower()
+                if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
+                    reason = safeguard_result.get("reasoning", "No specific reason provided.")
+                    policy = safeguard_result.get("violated_policy", "General Safety Policy")
+                    msg = (
+                        f"🛡️ **Safeguard Block ({verdict})**\n"
+                        f"- **Reason**: {reason}\n"
+                        f"- **Violated Policy**: {policy}"
+                    )
+                    await interaction.followup.send(msg)
+                    return
+            except Exception as e:
+                print(f"[txt2img] Safeguard check error: {e}")
 
-            if file:
-                embed = discord.Embed(title="🎨 Image Result", color=discord.Color.purple())
-                embed.add_field(name="Prompt", value=f"**{prompt}**", inline=False)
-                embed.add_field(name="Model", value=f"**{resolved['disp']}**", inline=False)
+            try:
+                resolved = catalog.resolve_image_entry(model)
+                quota_notice: str | None = None
+                if resolved.get("access_tier") not in ("free", "external"):
+                    user_allowed, q_status = await compute_quota.can_use_metered(user_id)
+                    if not user_allowed:
+                        resolved = catalog.resolve_image_entry(DEFAULT_IMAGE_MODEL)
+                        quota_notice = format_exhausted_notice(
+                            q_status, fallback_label=f"using {resolved['disp']}"
+                        )
+                    elif (
+                        resolved.get("provider") == "vertex"
+                        and await usage_tracker.is_vertex_capped()
+                    ):
+                        resolved = catalog.resolve_image_entry(DEFAULT_IMAGE_MODEL)
+                        quota_notice = f"Monthly Vertex cap reached • using {resolved['disp']}"
 
-                if resolved.get("provider") == "vertex":
-                    footer_parts = [ratio_val or "1:1"]
-                else:
-                    footer_parts = [f"{width}x{height}", f"seed: {seed}"]
-                    if enhance:
-                        footer_parts.append("enhanced")
-
-                embed.set_footer(text=" | ".join(footer_parts))
-                embed.set_image(url=f"attachment://{file.filename}")
-                content = f"-# {quota_notice}" if quota_notice else None
-                await interaction.followup.send(content=content, embed=embed, file=file)
-            else:
-                await interaction.followup.send(
-                    "❌ Failed to generate image. Please try again later.", ephemeral=True
+                ratio_val = aspect_ratio.value if aspect_ratio else None
+                file = await generate_image(
+                    prompt=prompt,
+                    model=resolved["id"],
+                    width=width,
+                    height=height,
+                    seed=seed,
+                    enhance=enhance,
+                    aspect_ratio=ratio_val,
+                    user_id=user_id,
+                    feature="txt2img",
                 )
 
-        except Exception as e:
-            await interaction.followup.send(f"❌ Error: {str(e)}", ephemeral=True)
+                if file:
+                    embed = discord.Embed(title="🎨 Image Result", color=discord.Color.purple())
+                    embed.add_field(name="Prompt", value=f"**{prompt}**", inline=False)
+                    embed.add_field(name="Model", value=f"**{resolved['disp']}**", inline=False)
+
+                    if resolved.get("provider") == "vertex":
+                        footer_parts = [ratio_val or "1:1"]
+                    else:
+                        footer_parts = [f"{width}x{height}", f"seed: {seed}"]
+                        if enhance:
+                            footer_parts.append("enhanced")
+
+                    embed.set_footer(text=" | ".join(footer_parts))
+                    embed.set_image(url=f"attachment://{file.filename}")
+                    content = f"-# {quota_notice}" if quota_notice else None
+                    await interaction.followup.send(content=content, embed=embed, file=file)
+                else:
+                    await interaction.followup.send(
+                        "❌ Failed to generate image. Please try again later.", ephemeral=True
+                    )
+
+            except Exception as e:
+                await interaction.followup.send(f"❌ Error: {str(e)}", ephemeral=True)
 
 
 async def setup(bot):

@@ -3,6 +3,7 @@ import discord
 from discord import Interaction, app_commands
 from discord.ext import commands
 
+from systems.ai.devlog import ai_request_context, log_request_start
 from systems.ai.prompts import build_system_message
 from systems.ai.providers import call_provider
 from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
@@ -76,40 +77,53 @@ async def dispatch_analysis(interaction: Interaction, image_url: str, prompt: st
     user_id = str(interaction.user.id)
     safeguard_func = getattr(bot, "check_safeguard", check_safeguard) if bot else check_safeguard
 
-    pre_result = await evaluate_safeguard(safeguard_func, [], prompt, "", fail_closed=False)
-    if is_unsafe_verdict(pre_result):
-        await interaction.followup.send(
-            "Sorry, something went wrong. Please try again.",
-            allowed_mentions=NO_MENTIONS,
+    with ai_request_context(
+        user_id=user_id,
+        guild_id=getattr(interaction.guild, "id", None),
+        channel_id=getattr(interaction.channel, "id", None),
+    ):
+        log_request_start(
+            feature="analyze",
+            user_id=user_id,
+            guild_id=getattr(interaction.guild, "id", None),
+            channel_id=getattr(interaction.channel, "id", None),
+            prompt=prompt,
+            has_image=True,
         )
-        return
+        pre_result = await evaluate_safeguard(safeguard_func, [], prompt, "", fail_closed=False)
+        if is_unsafe_verdict(pre_result):
+            await interaction.followup.send(
+                "Sorry, something went wrong. Please try again.",
+                allowed_mentions=NO_MENTIONS,
+            )
+            return
 
-    response = await generate_analysis(
-        image_url,
-        prompt,
-        user_id,
-        user=interaction.user,
-        channel=interaction.channel,
-        guild=interaction.guild,
-    )
-
-    safeguard_result = await evaluate_safeguard(
-        safeguard_func, [], prompt, response, fail_closed=False
-    )
-    if is_unsafe_verdict(safeguard_result):
-        await interaction.followup.send(
-            "Sorry, something went wrong. Please try again.",
-            allowed_mentions=NO_MENTIONS,
+        response = await generate_analysis(
+            image_url,
+            prompt,
+            user_id,
+            user=interaction.user,
+            channel=interaction.channel,
+            guild=interaction.guild,
         )
-        return
 
-    if len(response) > 1900:
-        chunks = [response[i : i + 1900] for i in range(0, len(response), 1900)]
-        await interaction.followup.send(chunks[0], allowed_mentions=NO_MENTIONS)
-        for chunk in chunks[1:]:
-            await interaction.channel.send(chunk, allowed_mentions=NO_MENTIONS)
-    else:
-        await interaction.followup.send(response, allowed_mentions=NO_MENTIONS)
+        safeguard_result = await evaluate_safeguard(
+            safeguard_func, [], prompt, response, fail_closed=False
+        )
+        if is_unsafe_verdict(safeguard_result):
+            await interaction.followup.send(
+                "Sorry, something went wrong. Please try again.",
+                allowed_mentions=NO_MENTIONS,
+            )
+            return
+
+        if len(response) > 1900:
+            chunks = [response[i : i + 1900] for i in range(0, len(response), 1900)]
+            await interaction.followup.send(chunks[0], allowed_mentions=NO_MENTIONS)
+            for chunk in chunks[1:]:
+                await interaction.channel.send(chunk, allowed_mentions=NO_MENTIONS)
+        else:
+            await interaction.followup.send(response, allowed_mentions=NO_MENTIONS)
 
 
 class AnalyzeCommand(commands.Cog):

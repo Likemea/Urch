@@ -15,6 +15,7 @@ from typing import Any
 import aiohttp
 
 from systems.ai.catalog import catalog
+from systems.ai.devlog import log_provider_call
 from systems.core import config
 from systems.core.database import db
 
@@ -206,6 +207,17 @@ class UsageTracker:
                 await compute_quota.on_metered_usage(str(effective_user), cost_usd, now)
             except Exception as exc:
                 print(f"[Usage] Quota update failed: {exc}")
+
+        log_provider_call(
+            provider=provider,
+            model_id=model_id,
+            feature=effective_feature,
+            user_id=effective_user,
+            cost_usd=cost_usd,
+            latency_ms=latency_ms,
+            status=status,
+            error_code=error_code,
+        )
 
         return cost_usd
 

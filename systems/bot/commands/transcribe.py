@@ -8,6 +8,7 @@ import discord
 from discord import app_commands, Interaction
 from discord.ext import commands
 from systems.core import config
+from systems.ai.devlog import ai_request_context, log_request_start
 from systems.ai.providers import get_session
 
 GROQ_API_KEY = config.GROQ_API_KEY
@@ -191,7 +192,18 @@ class TranscribeCommand(commands.Cog):
 
         await interaction.response.defer(thinking=True)
         try:
-            await process_transcription(interaction, file)
+            with ai_request_context(
+                user_id=str(interaction.user.id),
+                guild_id=getattr(interaction.guild, "id", None),
+                channel_id=getattr(interaction.channel, "id", None),
+            ):
+                log_request_start(
+                    feature="transcribe",
+                    user_id=str(interaction.user.id),
+                    guild_id=getattr(interaction.guild, "id", None),
+                    channel_id=getattr(interaction.channel, "id", None),
+                )
+                await process_transcription(interaction, file)
         except Exception as e:
             await interaction.followup.send(f"❌ {str(e)}")
 
@@ -224,7 +236,18 @@ class TranscribeCommand(commands.Cog):
 
         await interaction.response.defer(thinking=True)
         try:
-            await process_transcription(interaction, attachment)
+            with ai_request_context(
+                user_id=str(interaction.user.id),
+                guild_id=getattr(interaction.guild, "id", None),
+                channel_id=getattr(interaction.channel, "id", None),
+            ):
+                log_request_start(
+                    feature="transcribe",
+                    user_id=str(interaction.user.id),
+                    guild_id=getattr(interaction.guild, "id", None),
+                    channel_id=getattr(interaction.channel, "id", None),
+                )
+                await process_transcription(interaction, attachment)
         except Exception as e:
             await interaction.followup.send(f"❌ {str(e)}")
 

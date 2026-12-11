@@ -4,6 +4,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from systems.ai.catalog import catalog, is_model_healthy
+from systems.ai.devlog import ai_request_context, log_request_start
 from systems.ai.functions.audio_gen import DEFAULT_MODEL, DEFAULT_VOICE, generate_audio
 from systems.bot.safeguard import check_safeguard
 
@@ -80,53 +81,65 @@ class TTSCommand(commands.Cog):
             )
             return
 
-        safeguard_func = getattr(self.bot, "check_safeguard", check_safeguard)
-        try:
-            safeguard_result = await safeguard_func([], clean_text, "")
-            verdict = safeguard_result.get("verdict", "safe").lower()
-            if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-                reason = safeguard_result.get("reasoning", "No specific reason provided.")
-                policy = safeguard_result.get("violated_policy", "General Safety Policy")
-                msg = (
-                    f"🛡️ **Safeguard Block ({verdict})**\n"
-                    f"- **Reason**: {reason}\n"
-                    f"- **Violated Policy**: {policy}"
-                )
-                await interaction.followup.send(msg)
-                return
-        except Exception as e:
-            print(f"[tts] Safeguard check error: {e}")
-
-        try:
-            resolved = catalog.resolve_tts_entry(model)
-            file = await generate_audio(
-                input_text=clean_text,
-                voice=voice,
-                speed=speed,
-                model=resolved["id"],
-                user_id=user_id,
+        with ai_request_context(
+            user_id=user_id,
+            guild_id=getattr(interaction.guild, "id", None),
+            channel_id=getattr(interaction.channel, "id", None),
+        ):
+            log_request_start(
                 feature="tts",
+                user_id=user_id,
+                guild_id=getattr(interaction.guild, "id", None),
+                channel_id=getattr(interaction.channel, "id", None),
+                prompt=clean_text,
             )
+            safeguard_func = getattr(self.bot, "check_safeguard", check_safeguard)
+            try:
+                safeguard_result = await safeguard_func([], clean_text, "")
+                verdict = safeguard_result.get("verdict", "safe").lower()
+                if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
+                    reason = safeguard_result.get("reasoning", "No specific reason provided.")
+                    policy = safeguard_result.get("violated_policy", "General Safety Policy")
+                    msg = (
+                        f"🛡️ **Safeguard Block ({verdict})**\n"
+                        f"- **Reason**: {reason}\n"
+                        f"- **Violated Policy**: {policy}"
+                    )
+                    await interaction.followup.send(msg)
+                    return
+            except Exception as e:
+                print(f"[tts] Safeguard check error: {e}")
 
-            if file:
-                preview = clean_text if len(clean_text) <= 100 else f"{clean_text[:97]}..."
-                embed = discord.Embed(
-                    title="🎙️ Speech",
-                    description=f"**Text:** {preview}",
-                    color=discord.Color.teal(),
+            try:
+                resolved = catalog.resolve_tts_entry(model)
+                file = await generate_audio(
+                    input_text=clean_text,
+                    voice=voice,
+                    speed=speed,
+                    model=resolved["id"],
+                    user_id=user_id,
+                    feature="tts",
                 )
-                embed.add_field(name="Voice", value=voice, inline=True)
-                embed.add_field(name="Speed", value=f"{speed}x", inline=True)
-                embed.add_field(name="Model", value=resolved["disp"], inline=True)
 
-                await interaction.followup.send(embed=embed, file=file)
-            else:
-                await interaction.followup.send(
-                    "❌ Failed to generate speech. Please try again later.",
-                    ephemeral=True,
-                )
-        except Exception as e:
-            await interaction.followup.send(f"❌ Error: {str(e)}", ephemeral=True)
+                if file:
+                    preview = clean_text if len(clean_text) <= 100 else f"{clean_text[:97]}..."
+                    embed = discord.Embed(
+                        title="🎙️ Speech",
+                        description=f"**Text:** {preview}",
+                        color=discord.Color.teal(),
+                    )
+                    embed.add_field(name="Voice", value=voice, inline=True)
+                    embed.add_field(name="Speed", value=f"{speed}x", inline=True)
+                    embed.add_field(name="Model", value=resolved["disp"], inline=True)
+
+                    await interaction.followup.send(embed=embed, file=file)
+                else:
+                    await interaction.followup.send(
+                        "❌ Failed to generate speech. Please try again later.",
+                        ephemeral=True,
+                    )
+            except Exception as e:
+                await interaction.followup.send(f"❌ Error: {str(e)}", ephemeral=True)
 
 
 async def setup(bot):
