@@ -31,7 +31,7 @@ LENGTH_TRUNCATION_NOTICE = "\n\n*(Response cut off — token limit reached)*"
 # Reading untrusted external content taints the turn and blocks public forum posting.
 TAINT_SOURCE_TOOLS = frozenset({"web_search", "fetch_webpage", "mcp_utilities"})
 TAINT_BLOCKED_TOOLS = frozenset({"forum_post"})
-READ_ONLY_TOOLS = frozenset({"web_search", "fetch_webpage", "mcp_utilities"})
+READ_ONLY_TOOLS = frozenset({"web_search", "fetch_webpage", "mcp_utilities", "load_skill"})
 UNTRUSTED_OUTPUT_TOOLS = frozenset(
     {"web_search", "fetch_webpage", "mcp_utilities", "execute_code", "cloud_sandbox"}
 )
@@ -47,6 +47,7 @@ _TOOL_META: dict[str, tuple[str, str]] = {
     "mcp_utilities": ("🧰", "MCP Utility"),
     "mcp_media": ("📊", "MCP Media"),
     "cloud_sandbox": ("☁️", "Cloud Sandbox"),
+    "load_skill": ("📖", "Skill"),
 }
 
 _SUMMARY_CTRL_RE = re.compile(r"[\x00-\x1f\x7f`]+")
@@ -169,6 +170,10 @@ def _summarize_tool_call(fn_name: str, fn_args) -> str:
         if server == "ffmpeg":
             return f"{icon} Processing media"
         return f"{icon} Rendering media"
+
+    if fn_name == "load_skill":
+        sname = _clean_summary_text(str(args.get("name") or ""), max_len=28)
+        return f"{icon} Loading {sname} skill" if sname else f"{icon} Loading skill"
 
     if fn_name == "cloud_sandbox":
         cmd = _clean_summary_text(str(args.get("command") or ""), max_len=36)

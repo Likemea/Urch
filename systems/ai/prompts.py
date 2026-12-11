@@ -8,6 +8,8 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any
 
+from systems.ai.skills import skill_registry
+
 MAX_TOOL_OUTPUT_CHARS = 6000
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -145,10 +147,17 @@ def build_system_message(
     *,
     enabled_tools: Iterable[str] | None = None,
     mode: str = "chat",
+    include_skills: bool | None = None,
 ) -> dict[str, str]:
     """Assemble Urch's static system policy message (cache-stable prefix)."""
     tool_set = {str(t) for t in (enabled_tools or ()) if t}
     policy_body = _CORE_IDENTITY + _build_tool_policy(tool_set)
+
+    show_skills = ("load_skill" in tool_set) if include_skills is None else bool(include_skills)
+    if show_skills:
+        skill_index = skill_registry.format_index()
+        if skill_index:
+            policy_body += f"\n\n{skill_index}"
 
     if mode == "analyze":
         policy_body += (

@@ -444,7 +444,8 @@ def sanitize_payload(payload: dict, caps: dict) -> dict:
         clean.pop("reasoning_effort", None)
 
     if (
-        clean.get("model") in ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+        clean.get("model")
+        in ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "mistralai/mistral-large-4"]
         and clean.get("reasoning_effort") == "none"
     ):
         clean.pop("reasoning_effort", None)

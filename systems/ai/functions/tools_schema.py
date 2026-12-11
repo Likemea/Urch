@@ -288,4 +288,25 @@ AGENT_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": (
+                "Load detailed instructions, schemas, and examples for a built-in Urch skill "
+                "listed in <available_skills>. Call before using complex tools when a skill matches."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Exact skill name from <available_skills>.",
+                    },
+                    "summary": _SUMMARY_PROPERTY,
+                },
+                "required": ["name"],
+            },
+        },
+    },
 ]

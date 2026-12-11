@@ -17,6 +17,7 @@ from systems.ai.functions.web_fetch import fetch_webpage
 from systems.ai.functions.web_search import web_search
 from systems.ai.mcp_client import MCP_SERVERS, mcp_client
 from systems.ai.quota import compute_quota, format_exhausted_notice
+from systems.ai.skills import skill_registry
 from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
 
 
@@ -41,7 +42,15 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
     args.pop("summary", None)
 
     try:
-        if tool_name == "web_search":
+        if tool_name == "load_skill":
+            skill_name = str(args.get("name") or "").strip()
+            skill = skill_registry.get(skill_name)
+            if not skill:
+                avail = ", ".join(skill_registry.names()) or "none"
+                return f"Error: Unknown skill '{skill_name}'. Available skills: {avail}", None
+            return f'<skill name="{skill.name}">\n{skill.body}\n</skill>', None
+
+        elif tool_name == "web_search":
             query = args.get("query", "")
             max_results = args.get("max_results", 3)
             try:
