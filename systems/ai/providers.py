@@ -522,7 +522,7 @@ PROVIDERS: dict[str, dict[str, Any]] = {
     },
     "pollinations": {
         "url": "https://gen.pollinations.ai/v1/chat/completions",
-        "image_url": "https://gen.pollinations.ai/image",
+        "image_url": "https://gen.pollinations.ai/v1/images/generations",
         "audio_url": "https://gen.pollinations.ai/v1/audio/speech",
         "transcribe_url": "https://gen.pollinations.ai/v1/audio/transcriptions",
         "decisions_url": "https://gen.pollinations.ai/alpha/decisions",

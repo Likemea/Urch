@@ -23,7 +23,7 @@ MAX_AUDIO_STT_COST_PER_HOUR = 0.50
 MAX_AUDIO_TTS_COST_PER_1K_CHARS = 0.20
 
 EXCLUDED_CATEGORIES = frozenset({"video", "3d", "realtime"})
-DEFAULT_IMAGE_MODEL = "zimage"
+DEFAULT_IMAGE_MODEL = "moss-image"
 DEFAULT_TTS_MODEL = "openai/tts-1"
 FALLBACK_MODEL_KEY = "nemotron-3.5-lightning"
 
@@ -57,6 +57,8 @@ LEGACY_TEXT_MODEL_MAP: dict[str, str] = {
 }
 
 LEGACY_IMAGE_MODEL_MAP: dict[str, str] = {
+    "moss": "openmoss/moss-image",
+    "moss-image": "openmoss/moss-image",
     "dreamshaper": "tongyi-mai/z-image-turbo",
     "zimage": "tongyi-mai/z-image-turbo",
     "flux": "black-forest-labs/flux.1-schnell",
@@ -92,6 +94,7 @@ PREFERRED_SHORT_KEYS: dict[str, str] = {
     "moonshotai/kimi-k2.6": "kimi-k2.6",
     "nvidia/nemotron-3-ultra": "nemotron-3-ultra",
     # Image short keys
+    "openmoss/moss-image": "moss-image",
     "tongyi-mai/z-image-turbo": "zimage",
     "black-forest-labs/flux.1-schnell": "flux",
     "black-forest-labs/flux.2-klein-4b": "klein",
@@ -639,6 +642,27 @@ SEED_POLLINATIONS_RAW: list[dict[str, Any]] = [
     },
     # Image models (<= $0.005/image)
     {
+        "name": "openmoss/moss-image",
+        "aliases": [],
+        "category": "image",
+        "publisher": "OpenMOSS",
+        "community": False,
+        "paid_only": False,
+        "flat_rate": True,
+        "title": "MOSS Image",
+        "description": "Generate detailed native-resolution images with strong text rendering from a text prompt.",
+        "input_modalities": ["text"],
+        "output_modalities": ["image"],
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/image/{prompt}",
+            "/v1/responses",
+            "/v1/chat/completions",
+        ],
+        "pricing": {"currency": "pollen", "completionImageTokens": "0.004"},
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 430},
+    },
+    {
         "name": "tongyi-mai/z-image-turbo",
         "aliases": ["zimage"],
         "category": "image",
@@ -998,7 +1022,7 @@ def _normalize_media_entry(raw: dict[str, Any]) -> dict[str, Any]:
         "health": dict(
             raw.get("health") or {"status": "unknown", "success_rate": None, "requests": 0}
         ),
-        "routable": raw["name"] == "tongyi-mai/z-image-turbo",
+        "routable": raw["name"] == "openmoss/moss-image",
         "router_info": (raw.get("description") or "").strip() or raw.get("title") or raw["name"],
     }
 

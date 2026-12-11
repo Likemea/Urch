@@ -193,6 +193,9 @@ def test_catalog_in_place_refresh_legacy_resolution_and_health():
     assert cat.resolve_text_key("openai") == "gpt-5.4-nano"
     assert cat.resolve_text_key("openai/gpt-6-luna") == "gpt-6-luna"
     assert cat.resolve_image_entry("dreamshaper")["id"] == "tongyi-mai/z-image-turbo"
+    assert cat.resolve_image_entry(None)["id"] == "openmoss/moss-image"
+    assert cat.resolve_image_entry("moss-image")["id"] == "openmoss/moss-image"
+    assert cat.resolve_image_entry("moss")["id"] == "openmoss/moss-image"
 
     # Health check skips down / low-success routes
     assert not is_model_healthy({"health": {"status": "down", "success_rate": 0, "requests": 50}})

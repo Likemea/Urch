@@ -5,6 +5,7 @@ forum post safeguard & rate limits, media generation size bounds, and dispatcher
 """
 
 from unittest.mock import AsyncMock, MagicMock, patch
+
 import discord
 import pytest
 
@@ -16,7 +17,7 @@ from systems.ai.functions.code_interpreter import (
 )
 from systems.ai.functions.dispatcher import dispatch_tool_call
 from systems.ai.functions.forum_post import _forum_post_timestamps, create_forum_post
-from systems.ai.functions.image_gen import MAX_IMAGE_BYTES, generate_image
+from systems.ai.functions.image_gen import MAX_IMAGE_RESPONSE_BYTES, generate_image
 from systems.ai.functions.tools_schema import AGENT_TOOLS
 
 
@@ -144,31 +145,89 @@ async def test_image_gen_and_audio_gen_reject_oversized_responses():
     mock_resp_img = MagicMock()
     mock_resp_img.status = 200
     mock_resp_img.content_length = None
-    mock_resp_img.content.read = AsyncMock(return_value=b"x" * (MAX_IMAGE_BYTES + 1))
+    mock_resp_img.content.read = AsyncMock(return_value=b"x" * (MAX_IMAGE_RESPONSE_BYTES + 1))
 
     mock_resp_aud = MagicMock()
     mock_resp_aud.status = 200
     mock_resp_aud.content_length = None
     mock_resp_aud.content.read = AsyncMock(return_value=b"x" * (MAX_AUDIO_BYTES + 1))
 
+    mock_session_img = MagicMock()
+    mock_session_img.post.return_value.__aenter__ = AsyncMock(return_value=mock_resp_img)
+    mock_session_img.post.return_value.__aexit__ = AsyncMock(return_value=None)
+
+    mock_session_aud = MagicMock()
+    mock_session_aud.post.return_value.__aenter__ = AsyncMock(return_value=mock_resp_aud)
+    mock_session_aud.post.return_value.__aexit__ = AsyncMock(return_value=None)
+
+    with patch(
+        "systems.ai.functions.image_gen.get_session",
+        AsyncMock(return_value=mock_session_img),
+    ):
+        img_res = await generate_image("test prompt")
+        assert img_res is None
+        mock_resp_img.content.read.assert_awaited_once_with(MAX_IMAGE_RESPONSE_BYTES + 1)
+
+    with patch(
+        "systems.ai.functions.audio_gen.get_session",
+        AsyncMock(return_value=mock_session_aud),
+    ):
+        aud_res = await generate_audio("test speech")
+        assert aud_res is None
+        mock_resp_aud.content.read.assert_awaited_once_with(MAX_AUDIO_BYTES + 1)
+
+
+@pytest.mark.asyncio
+async def test_pollinations_image_gen_uses_post_generations():
+    import base64
+    import json
+
+    fake_png = b"\x89PNG\r\n\x1a\nfake"
+    body = json.dumps(
+        {
+            "created": 1700000000,
+            "data": [
+                {
+                    "b64_json": base64.b64encode(fake_png).decode("ascii"),
+                    "media_type": "image/webp",
+                }
+            ],
+            "usage": {"input_tokens": 12, "output_tokens": 256, "total_tokens": 268},
+        }
+    ).encode("utf-8")
+
+    mock_resp = MagicMock()
+    mock_resp.status = 200
+    mock_resp.content_length = len(body)
+    mock_resp.content.read = AsyncMock(return_value=body)
+
     mock_session = MagicMock()
-    mock_session.get.return_value.__aenter__ = AsyncMock(return_value=mock_resp_img)
-    mock_session.get.return_value.__aexit__ = AsyncMock(return_value=None)
-    mock_session.post.return_value.__aenter__ = AsyncMock(return_value=mock_resp_aud)
+    mock_session.post.return_value.__aenter__ = AsyncMock(return_value=mock_resp)
     mock_session.post.return_value.__aexit__ = AsyncMock(return_value=None)
 
     with patch(
         "systems.ai.functions.image_gen.get_session",
         AsyncMock(return_value=mock_session),
     ):
-        img_res = await generate_image("test prompt")
-        assert img_res is None
-        mock_resp_img.content.read.assert_awaited_once_with(MAX_IMAGE_BYTES + 1)
+        res = await generate_image(
+            "a neon sign reading 'MOSS'",
+            width=768,
+            height=512,
+            seed=42,
+            enhance=True,
+            transparent=True,
+        )
 
-    with patch(
-        "systems.ai.functions.audio_gen.get_session",
-        AsyncMock(return_value=mock_session),
-    ):
-        aud_res = await generate_audio("test speech")
-        assert aud_res is None
-        mock_resp_aud.content.read.assert_awaited_once_with(MAX_AUDIO_BYTES + 1)
+    assert res is not None
+    assert res.filename.endswith(".webp")
+    assert res.fp.read() == fake_png
+    post_args, post_kwargs = mock_session.post.call_args
+    assert post_args[0] == "https://gen.pollinations.ai/v1/images/generations"
+    sent = post_kwargs["json"]
+    assert sent["model"] == "openmoss/moss-image"
+    assert sent["prompt"] == "a neon sign reading 'MOSS'"
+    assert sent["size"] == "768x512"
+    assert sent["response_format"] == "b64_json"
+    assert sent["seed"] == 42
+    assert sent["enhance"] is True
+    assert sent["background"] == "transparent"

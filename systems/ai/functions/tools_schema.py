@@ -97,7 +97,7 @@ AGENT_TOOLS = [
                     "model": {
                         "type": "string",
                         "description": (
-                            "Model for image generation/editing (e.g. 'zimage', 'flux', 'klein', "
+                            "Model for image generation/editing (e.g. 'moss-image', 'zimage', 'flux', 'klein', "
                             "'nano-banana-2-lite', 'nano-banana-2.1', 'nano-banana-3', "
                             "'nano-banana-2', 'nano-banana') "
                             "or text-to-speech (defaults to 'openai/tts-1')."

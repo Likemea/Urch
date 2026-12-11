@@ -187,15 +187,29 @@ async def test_graceful_fallbacks_for_chat_images_sandbox_and_mcp(fresh_db):
     assert "gemini-3.5-flash" != model_used and not model_used.startswith("google/gemini-3.5-flash")
     assert resp["choices"][0]["message"]["content"] == "free fallback ok"
 
-    # 2. Image: Nano Banana request falls back to free Pollinations zimage
+    # 2. Image: Nano Banana request falls back to default Pollinations image model
+    import base64
+    import json
+
+    img_payload = json.dumps(
+        {
+            "created": 1700000000,
+            "data": [
+                {
+                    "b64_json": base64.b64encode(b"fake").decode("ascii"),
+                    "media_type": "image/png",
+                }
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 10, "total_tokens": 15},
+        }
+    ).encode("utf-8")
     mock_resp = MagicMock()
     mock_resp.status = 200
-    mock_resp.content_length = 4
-    mock_resp.headers = {"Content-Type": "image/png"}
-    mock_resp.content.read = AsyncMock(return_value=b"fake")
+    mock_resp.content_length = len(img_payload)
+    mock_resp.content.read = AsyncMock(return_value=img_payload)
     mock_session = MagicMock()
-    mock_session.get.return_value.__aenter__ = AsyncMock(return_value=mock_resp)
-    mock_session.get.return_value.__aexit__ = AsyncMock(return_value=None)
+    mock_session.post.return_value.__aenter__ = AsyncMock(return_value=mock_resp)
+    mock_session.post.return_value.__aexit__ = AsyncMock(return_value=None)
 
     with (
         patch("systems.ai.functions.image_gen._generate_vertex_image", AsyncMock()) as mock_vertex,

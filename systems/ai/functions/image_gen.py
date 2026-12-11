@@ -1,7 +1,7 @@
 import base64
 import io
+import json
 import time
-import urllib.parse
 
 import aiohttp
 import discord
@@ -17,6 +17,8 @@ from systems.ai.quota import compute_quota
 from systems.ai.usage import usage_tracker
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+# Base64 JSON expands raw bytes by ~4/3 plus JSON envelope overhead.
+MAX_IMAGE_RESPONSE_BYTES = int(MAX_IMAGE_BYTES * 4 / 3) + 65536
 VALID_NANO_BANANA_ASPECT_RATIOS = (
     "1:1",
     "16:9",
@@ -281,42 +283,85 @@ async def generate_image(
                 feature=feature,
             )
 
-    encoded_prompt = urllib.parse.quote(prompt)
-    base_url = PROVIDERS["pollinations"]["image_url"]
+    url = PROVIDERS["pollinations"]["image_url"]
     api_key = PROVIDERS["pollinations"]["api_key"]
 
-    url = f"{base_url}/{encoded_prompt}"
-
-    headers = {}
+    headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    params = {
+    payload: dict = {
         "model": canonical_model,
-        "width": str(width),
-        "height": str(height),
-        "seed": str(kwargs.get("seed", -1)),
+        "prompt": prompt,
+        "size": f"{int(width)}x{int(height)}",
+        "response_format": "b64_json",
     }
 
+    seed = kwargs.get("seed", -1)
+    if seed is not None:
+        try:
+            payload["seed"] = int(seed)
+        except (TypeError, ValueError):
+            pass
     if kwargs.get("enhance"):
-        params["enhance"] = "true"
+        payload["enhance"] = True
     if kwargs.get("transparent"):
-        params["transparent"] = "true"
-    if kwargs.get("safe"):
-        params["safe"] = str(kwargs["safe"]).lower()
+        payload["background"] = "transparent"
+    if kwargs.get("safe") is not None and kwargs.get("safe") is not False:
+        payload["safe"] = kwargs["safe"]
     if kwargs.get("image"):
-        params["image"] = kwargs["image"]
+        payload["image"] = kwargs["image"]
 
     start_ts = time.perf_counter()
     session = await get_session()
-    async with session.get(
-        url, headers=headers, params=params, timeout=aiohttp.ClientTimeout(total=120)
+    async with session.post(
+        url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=120)
     ) as response:
         elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
         if response.status == 200:
-            data = await _read_bounded(response, MAX_IMAGE_BYTES)
-            if data is None:
+            raw_body = await _read_bounded(response, MAX_IMAGE_RESPONSE_BYTES)
+            if raw_body is None:
                 print("[ImageGen] Response exceeded maximum allowed size (10 MB)")
+                await usage_tracker.record(
+                    feature=feature,
+                    provider="pollinations",
+                    model_id=canonical_model,
+                    user_id=user_id,
+                    units=1.0,
+                    modality="image",
+                    latency_ms=elapsed_ms,
+                    status="error",
+                    error_code="SIZE_EXCEEDED",
+                    entry=entry,
+                )
+                return None
+
+            try:
+                body = json.loads(raw_body)
+                items = body.get("data") if isinstance(body, dict) else None
+                first = items[0] if isinstance(items, list) and items else None
+                b64_data = first.get("b64_json") if isinstance(first, dict) else None
+                if not isinstance(b64_data, str) or not b64_data:
+                    raise ValueError("missing b64_json")
+                data = base64.b64decode(b64_data)
+            except Exception as exc:
+                print(f"[ImageGen] Invalid response payload from {canonical_model}: {exc}")
+                await usage_tracker.record(
+                    feature=feature,
+                    provider="pollinations",
+                    model_id=canonical_model,
+                    user_id=user_id,
+                    units=0.0,
+                    modality="image",
+                    latency_ms=elapsed_ms,
+                    status="error",
+                    error_code="INVALID_RESPONSE",
+                    entry=entry,
+                )
+                return None
+
+            if not data or len(data) > MAX_IMAGE_BYTES:
+                print("[ImageGen] Decoded image exceeded maximum allowed size (10 MB) or was empty")
                 await usage_tracker.record(
                     feature=feature,
                     provider="pollinations",
@@ -334,14 +379,24 @@ async def generate_image(
             image_binary = io.BytesIO(data)
             image_binary.seek(0)
 
-            content_type = response.headers.get("Content-Type", "")
-            ext = "jpg" if "jpeg" in content_type else "png"
+            media_type = str(first.get("media_type") or "").lower()
+            if "jpeg" in media_type or "jpg" in media_type:
+                ext = "jpg"
+            elif "webp" in media_type:
+                ext = "webp"
+            elif "gif" in media_type:
+                ext = "gif"
+            else:
+                ext = "png"
 
+            usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
             await usage_tracker.record(
                 feature=feature,
                 provider="pollinations",
                 model_id=canonical_model,
                 user_id=user_id,
+                prompt_tokens=int(usage.get("input_tokens") or 0),
+                completion_tokens=int(usage.get("output_tokens") or 0),
                 units=1.0,
                 modality="image",
                 latency_ms=elapsed_ms,
