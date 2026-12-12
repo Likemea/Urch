@@ -240,7 +240,7 @@ def test_vertex_models_registered_and_non_routable():
     )
 
     for key, expected_id in (
-        ("gemini-3.5-flash", "google/gemini-3.5-flash"),
+        ("gemini-3-flash", "google/gemini-3-flash-preview"),
         ("gemini-3.1-pro", "google/gemini-3.1-pro-preview"),
     ):
         entry = MODELS[key]
@@ -251,9 +251,9 @@ def test_vertex_models_registered_and_non_routable():
         assert entry["vision"] is True
         assert entry["tools"] is True
 
-    # 1M prompt + 1M completion on Gemini 3.5 Flash = $0.50 + $3.00 = $3.50
+    # 1M prompt + 1M completion on Gemini 3 Flash = $0.50 + $3.00 = $3.50
     cost, tier = estimate_cost_usd(
-        "google/gemini-3.5-flash",
+        "google/gemini-3-flash-preview",
         prompt_tokens=1_000_000,
         completion_tokens=1_000_000,
     )
@@ -274,7 +274,7 @@ async def test_vertex_monthly_cap_triggers_free_fallback(fresh_db):
         timestamp=now_ts,
         feature="chat",
         provider="vertex",
-        model_id="google/gemini-3.5-flash",
+        model_id="google/gemini-3-flash-preview",
         access_tier="vertex",
         user_id="123",
         prompt_tokens=100_000,
@@ -306,14 +306,14 @@ async def test_vertex_monthly_cap_triggers_free_fallback(fresh_db):
 
     with patch("systems.ai.providers._post", new=fake_post):
         resp, used_id = await call_provider(
-            "gemini-3.5-flash",
+            "gemini-3-flash",
             {"messages": [{"role": "user", "content": "hello"}]},
         )
 
     assert resp["choices"][0]["message"]["content"] == "free fallback reply"
     assert len(called_providers) == 1
     assert called_providers[0][0] != "vertex"
-    assert used_id != "google/gemini-3.5-flash"
+    assert used_id != "google/gemini-3-flash-preview"
 
 
 @pytest.mark.asyncio
@@ -351,7 +351,7 @@ async def test_vertex_post_uses_adc_bearer_token():
         ),
         patch("systems.ai.providers.get_session", AsyncMock(return_value=_FakeSession())),
     ):
-        resp = await _post("vertex", {"model": "google/gemini-3.5-flash", "messages": []})
+        resp = await _post("vertex", {"model": "google/gemini-3-flash-preview", "messages": []})
 
     assert resp["choices"][0]["message"]["content"] == "ok"
     assert captured_headers["headers"]["Authorization"] == "Bearer adc-tok-123"

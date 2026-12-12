@@ -1,7 +1,7 @@
 # Urch/functions/web_fetch.py
 """
 Webpage scraping engine for Urch.
-Uses aiohttp and trafilatura (with fallback) to extract clean, LLM-friendly text.
+Uses aiohttp and trafilatura (with fallback) to extract readable text.
 Enforces SSRF defense (with DNS pinning via custom resolver to prevent TOCTOU rebinding
 and IPv6 transitional address unwrapping), 1MB max response stream cap, an 8-second
 HTTP timeout, and 4,000-character truncation ceiling.

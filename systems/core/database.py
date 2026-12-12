@@ -106,20 +106,6 @@ class Database:
         """):
             pass
 
-        for alter_sql in (
-            "ALTER TABLE users ADD COLUMN autoroll_active BOOLEAN DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN pit_luck REAL DEFAULT 0.0",
-            "ALTER TABLE users ADD COLUMN autoroll_fuel_type TEXT",
-            "ALTER TABLE users ADD COLUMN autoroll_fuel_seconds REAL DEFAULT 0.0",
-            "ALTER TABLE users ADD COLUMN autoroll_fuel_burned REAL DEFAULT 0.0",
-        ):
-            try:
-                async with self.conn.execute(alter_sql):
-                    pass
-                await self.conn.commit()
-            except aiosqlite.OperationalError:
-                pass
-
         # User inventory table
         async with self.conn.execute("""
             CREATE TABLE IF NOT EXISTS user_inventory (
@@ -173,15 +159,6 @@ class Database:
         """):
             pass
 
-        try:
-            async with self.conn.execute(
-                "ALTER TABLE user_params ADD COLUMN tooling TEXT DEFAULT 'Auto'"
-            ):
-                pass
-            await self.conn.commit()
-        except aiosqlite.OperationalError:
-            pass
-
         # User personas table
         async with self.conn.execute("""
             CREATE TABLE IF NOT EXISTS user_personas (
@@ -209,13 +186,6 @@ class Database:
             )
         """):
             pass
-
-        async with self.conn.execute("PRAGMA table_info(conversation_history)") as cur:
-            cols = [r["name"] for r in await cur.fetchall()]
-            if "channel_id" not in cols:
-                await self.conn.execute(
-                    "ALTER TABLE conversation_history ADD COLUMN channel_id TEXT"
-                )
 
         # indexes for performance
         async with self.conn.execute("""
@@ -328,9 +298,6 @@ class Database:
             pass
 
         await self.conn.commit()
-        await self._sanitize_glitched_potions()
-        await self._migrate_v16_industrialization()
-        await self._migrate_default_max_completion_tokens()
         logger.info("Database initialized successfully")
 
     async def _commit_if_not_in_tx(self):
@@ -405,139 +372,6 @@ class Database:
                 self._user_locks.pop(uid, None)
                 self._lock_usage.pop(uid, None)
                 self._user_lock_refcount.pop(uid, None)
-
-    async def _sanitize_glitched_potions(self):
-        """One-time / startup normalization for glitched potion durations and charges."""
-        try:
-            now = int(datetime.now(timezone.utc).timestamp())
-            MAX_DURATION_SECONDS = 86400  # 24 hours max active duration
-            MAX_CHARGES = 1000
-
-            async with self._lock:
-                async with self.conn.execute(
-                    "SELECT user_id, currency_type, amount FROM user_currencies WHERE currency_type LIKE 'potion_%'"
-                ) as cursor:
-                    rows = await cursor.fetchall()
-
-                updates = []
-                for row in rows:
-                    user_id = row["user_id"]
-                    curr_type = row["currency_type"]
-                    amount = row["amount"]
-
-                    if curr_type.startswith("potion_exp_"):
-                        # Expired potion: clean up
-                        if 0 < amount <= now:
-                            updates.append((0, user_id, curr_type))
-                        # Duration exceeds max limit (24 hours): clamp to max duration from now
-                        elif amount > now + MAX_DURATION_SECONDS:
-                            new_exp = now + MAX_DURATION_SECONDS
-                            updates.append((new_exp, user_id, curr_type))
-
-                    elif curr_type.startswith("potion_charge_"):
-                        # Charge exceeds max limit: clamp to 1000 charges
-                        if amount > MAX_CHARGES:
-                            updates.append((MAX_CHARGES, user_id, curr_type))
-                        elif amount <= 0:
-                            updates.append((0, user_id, curr_type))
-
-                if updates:
-                    for new_val, uid, ctype in updates:
-                        if new_val == 0:
-                            await self.conn.execute(
-                                "DELETE FROM user_currencies WHERE user_id = ? AND currency_type = ?",
-                                (uid, ctype),
-                            )
-                        else:
-                            await self.conn.execute(
-                                "UPDATE user_currencies SET amount = ? WHERE user_id = ? AND currency_type = ?",
-                                (new_val, uid, ctype),
-                            )
-                    await self._commit_if_not_in_tx()
-                    logger.info(f"Sanitized {len(updates)} glitched potion entries in database.")
-        except Exception as e:
-            logger.warning(f"Error while sanitizing glitched potions: {e}")
-
-    async def _migrate_v16_industrialization(self):
-        """One-time migration: pauses legacy autorollers and grants a starter fuel pack."""
-        try:
-            async with self._lock:
-                async with self.conn.execute(
-                    "SELECT value FROM bot_meta WHERE key = 'v16_industrialization_migrated'"
-                ) as cur:
-                    if await cur.fetchone():
-                        return
-
-                async with self.transaction():
-                    async with self.conn.execute(
-                        """
-                        SELECT DISTINCT u.user_id
-                        FROM users u
-                        LEFT JOIN user_upgrades upg
-                            ON u.user_id = upg.user_id
-                            AND upg.category = 'roll'
-                            AND upg.upgrade_key = 'autoroll_unlock'
-                            AND upg.tier >= 1
-                        WHERE u.autoroll_active = 1 OR upg.user_id IS NOT NULL
-                        """
-                    ) as cur:
-                        rows = await cur.fetchall()
-                        migrated_users = [row["user_id"] for row in rows]
-
-                    if migrated_users:
-                        await self.conn.execute(
-                            "UPDATE users SET autoroll_active = 0 WHERE autoroll_active = 1"
-                        )
-                        starter_rows = []
-                        for uid in migrated_users:
-                            starter_rows.append((uid, "cfuel_mk1", 12))
-                            starter_rows.append((uid, "ref_fuel_t1", 20))
-                        await self.conn.executemany(
-                            """
-                            INSERT INTO user_currencies (user_id, currency_type, amount)
-                            VALUES (?, ?, ?)
-                            ON CONFLICT(user_id, currency_type) DO UPDATE SET
-                                amount = amount + excluded.amount
-                            """,
-                            starter_rows,
-                        )
-                        logger.info(
-                            f"v1.6 migration: paused autoroll and granted starter fuel to {len(migrated_users)} users."
-                        )
-
-                    await self.conn.execute(
-                        "INSERT OR REPLACE INTO bot_meta (key, value) VALUES ('v16_industrialization_migrated', '1')"
-                    )
-        except Exception as e:
-            logger.warning(f"Error during v1.6 industrialization migration: {e}")
-
-    async def _migrate_default_max_completion_tokens(self):
-        """One-time migration: raise untouched legacy 1000 token defaults to 16384."""
-        try:
-            async with self._lock:
-                async with self.conn.execute(
-                    "SELECT value FROM bot_meta WHERE key = 'max_completion_tokens_16384_migrated'"
-                ) as cur:
-                    if await cur.fetchone():
-                        return
-
-                async with self.transaction():
-                    async with self.conn.execute(
-                        "UPDATE user_params SET max_completion_tokens = 16384 "
-                        "WHERE max_completion_tokens = 1000"
-                    ) as cur:
-                        updated = cur.rowcount
-
-                    await self.conn.execute(
-                        "INSERT OR REPLACE INTO bot_meta (key, value) "
-                        "VALUES ('max_completion_tokens_16384_migrated', '1')"
-                    )
-                    if updated:
-                        logger.info(
-                            f"Migrated default max_completion_tokens (1000 -> 16384) for {updated} users."
-                        )
-        except Exception as e:
-            logger.warning(f"Error during max_completion_tokens migration: {e}")
 
     async def _check_conn(self):
         if not self.conn:

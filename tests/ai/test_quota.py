@@ -90,7 +90,7 @@ async def test_session_anchored_5h_and_7d_windows_and_reset(fresh_db):
         t0 + 120.0,
         0.075,
         feature="chat",
-        model_id="google/gemini-3.5-flash",
+        model_id="google/gemini-3-flash-preview",
     )
 
     st2 = await compute_quota.get_status(uid, now=t0 + 180.0)
@@ -146,7 +146,9 @@ async def test_owner_bypass_and_warning_footer(fresh_db):
 
     # Warning footer triggers at >=80% for non-bypassed users
     uid = "user_warn_85"
-    await _seed_spend(fresh_db, uid, t0, 0.085, feature="chat", model_id="google/gemini-3.5-flash")
+    await _seed_spend(
+        fresh_db, uid, t0, 0.085, feature="chat", model_id="google/gemini-3-flash-preview"
+    )
     st_warn = await compute_quota.get_status(uid, now=t0 + 5.0)
     warn = format_warning_footer(st_warn)
     assert warn is not None
@@ -178,13 +180,15 @@ async def test_graceful_fallbacks_for_chat_images_sandbox_and_mcp(fresh_db):
 
     with patch("systems.ai.providers._post", side_effect=fake_post):
         resp, model_used = await call_provider(
-            "gemini-3.5-flash",
+            "gemini-3-flash",
             {"messages": [{"role": "user", "content": "hi"}]},
             user_id=uid,
         )
     assert len(posted_providers) == 1
     assert posted_providers[0] not in ("vertex", "vertex_meta")
-    assert "gemini-3.5-flash" != model_used and not model_used.startswith("google/gemini-3.5-flash")
+    assert "gemini-3-flash" != model_used and not model_used.startswith(
+        "google/gemini-3-flash-preview"
+    )
     assert resp["choices"][0]["message"]["content"] == "free fallback ok"
 
     # 2. Image: Nano Banana request falls back to default Pollinations image model

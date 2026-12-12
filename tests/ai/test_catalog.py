@@ -189,11 +189,13 @@ def test_catalog_in_place_refresh_legacy_resolution_and_health():
     models_ref = cat.models
     images_ref = cat.image_models
 
-    # Legacy migrations resolve cleanly to live official entries
-    assert cat.resolve_text_key("llama3.1-8b") == FALLBACK_MODEL_KEY
+    # Shorthand aliases and unknown keys resolve cleanly
+    assert cat.resolve_text_key("unknown-old-model") is None
+    assert cat.resolve_text_key(FALLBACK_MODEL_KEY) == FALLBACK_MODEL_KEY
     assert cat.resolve_text_key("openai") == "gpt-5.4-nano"
+    assert cat.resolve_text_key("grok") == "grok-4.3"
     assert cat.resolve_text_key("openai/gpt-6-luna") == "gpt-6-luna"
-    assert cat.resolve_image_entry("dreamshaper")["id"] == "tongyi-mai/z-image-turbo"
+    assert cat.resolve_image_entry("zimage")["id"] == "tongyi-mai/z-image-turbo"
     assert cat.resolve_image_entry(None)["id"] == "openmoss/moss-image"
     assert cat.resolve_image_entry("moss-image")["id"] == "openmoss/moss-image"
     assert cat.resolve_image_entry("moss")["id"] == "openmoss/moss-image"

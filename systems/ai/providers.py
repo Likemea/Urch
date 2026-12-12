@@ -521,7 +521,7 @@ _session: aiohttp.ClientSession | None = None
 
 
 async def get_session() -> aiohttp.ClientSession:
-    """Get the shared, global aiohttp.ClientSession."""
+    """Return the shared aiohttp.ClientSession."""
     global _session
     if _session is None or _session.closed:
         _session = aiohttp.ClientSession()

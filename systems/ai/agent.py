@@ -637,7 +637,7 @@ async def run_agent_loop(
             final_payload["messages"] = _flatten_tool_history(list(payload["messages"])) + [
                 {
                     "role": "user",
-                    "content": "Summarize your findings so far into a final, comprehensive response for the user based on the tool outputs above.",
+                    "content": "Summarize your findings so far into a final response for the user based on the tool outputs above.",
                 }
             ]
             try:
