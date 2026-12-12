@@ -2,6 +2,7 @@
 """Tests for Pollinations live catalog budget filtering, alias migration, health, and tiering."""
 
 from systems.ai.catalog import (
+    ALLOWED_COMMUNITY_MODELS,
     FALLBACK_MODEL_KEY,
     ModelCatalog,
     classify_access_tier,
@@ -242,3 +243,60 @@ def test_catalog_in_place_refresh_legacy_resolution_and_health():
     assert cat.image_models is images_ref
     assert "hy4-flash" in cat.models
     assert cat.last_sync_ok is True
+
+
+def test_allowlisted_community_models_pass_budget_and_seed_into_catalog():
+    assert is_model_within_budget(
+        {
+            "name": "community/YoannDev90/qwen3.7-flash",
+            "category": "text",
+            "community": True,
+            "paid_only": False,
+            "pricing": {
+                "currency": "pollen",
+                "promptTextTokens": "0.0000001",
+                "completionTextTokens": "0.0000004",
+            },
+        }
+    )
+    # Allowlisted community models still obey paid_only and cost ceilings
+    assert not is_model_within_budget(
+        {
+            "name": "community/YoannDev90/qwen3.7-flash",
+            "category": "text",
+            "community": True,
+            "paid_only": True,
+            "pricing": {
+                "currency": "pollen",
+                "promptTextTokens": "0.0000001",
+                "completionTextTokens": "0.0000004",
+            },
+        }
+    )
+    assert not is_model_within_budget(
+        {
+            "name": "community/Saauf/laguna-xs-2.1",
+            "category": "text",
+            "community": True,
+            "paid_only": False,
+            "pricing": {
+                "currency": "pollen",
+                "promptTextTokens": "0.0000004",
+                "completionTextTokens": "0.000009",
+            },
+        }
+    )
+
+    cat = ModelCatalog()
+    expected = {
+        "qwen3.7-flash": "community/YoannDev90/qwen3.7-flash",
+        "nemotron-3.5-super-vl": "community/Saauf/nemotron-3.5-super-vl",
+        "laguna-xs-2.1": "community/Saauf/laguna-xs-2.1",
+        "minimax-m3.1-flash": "community/Saauf/minimax-m3.1-flash",
+    }
+    assert set(expected.values()) == ALLOWED_COMMUNITY_MODELS
+    for short_key, canonical_id in expected.items():
+        assert short_key in cat.models
+        assert cat.models[short_key]["id"] == canonical_id
+        assert cat.models[short_key]["access_tier"] == "quest"
+        assert cat.resolve_text_key(canonical_id) == short_key

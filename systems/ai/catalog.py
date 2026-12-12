@@ -27,6 +27,16 @@ DEFAULT_IMAGE_MODEL = "moss-image"
 DEFAULT_TTS_MODEL = "openai/tts-1"
 FALLBACK_MODEL_KEY = "nemotron-3.5-lightning"
 
+# Curated community QUEST models filling gaps where official equivalents are PAID-only or absent.
+ALLOWED_COMMUNITY_MODELS: frozenset[str] = frozenset(
+    {
+        "community/YoannDev90/qwen3.7-flash",
+        "community/Saauf/nemotron-3.5-super-vl",
+        "community/Saauf/laguna-xs-2.1",
+        "community/Saauf/minimax-m3.1-flash",
+    }
+)
+
 # Legacy Urch keys / renamed Pollinations aliases -> canonical model IDs.
 LEGACY_TEXT_MODEL_MAP: dict[str, str] = {
     "llama3.1-8b": "nvidia/nemotron-3.5-lightning",
@@ -46,8 +56,8 @@ LEGACY_TEXT_MODEL_MAP: dict[str, str] = {
     "gemini-2.5-flash": "google/gemini-3.5-flash",
     "gemini-2.5-pro": "google/gemini-3.1-pro-preview",
     "community/AkshayCoder48/gemini-2.5-flash": "openai/gpt-6-luna",
-    "step-3.7-flash": "minimax/minimax-m3.1-flash",
-    "community/AkshayCoder48/step-3.7-flash": "minimax/minimax-m3.1-flash",
+    "step-3.7-flash": "community/Saauf/minimax-m3.1-flash",
+    "community/AkshayCoder48/step-3.7-flash": "community/Saauf/minimax-m3.1-flash",
     "muse-glimmer": "meta/muse-spark-open",
     "vendouple/muse-glimmer-30b:free": "meta/muse-spark-open",
     "ministral-3-14b": "mistralai/mistral-large-3",
@@ -93,6 +103,11 @@ PREFERRED_SHORT_KEYS: dict[str, str] = {
     "x-ai/grok-4.6": "grok-4.6",
     "moonshotai/kimi-k2.6": "kimi-k2.6",
     "nvidia/nemotron-3-ultra": "nemotron-3-ultra",
+    # Curated community QUEST short keys
+    "community/YoannDev90/qwen3.7-flash": "qwen3.7-flash",
+    "community/Saauf/nemotron-3.5-super-vl": "nemotron-3.5-super-vl",
+    "community/Saauf/laguna-xs-2.1": "laguna-xs-2.1",
+    "community/Saauf/minimax-m3.1-flash": "minimax-m3.1-flash",
     # Image short keys
     "openmoss/moss-image": "moss-image",
     "tongyi-mai/z-image-turbo": "zimage",
@@ -621,6 +636,207 @@ SEED_POLLINATIONS_RAW: list[dict[str, Any]] = [
         },
         "health": {"status": "healthy", "success_rate": 100.0, "requests": 200},
     },
+    # Curated community QUEST text models (allowlisted in ALLOWED_COMMUNITY_MODELS)
+    {
+        "name": "community/YoannDev90/qwen3.7-flash",
+        "aliases": ["YoannDev90/qwen3.7-flash"],
+        "category": "text",
+        "publisher": "YoannDev90",
+        "community": True,
+        "paid_only": False,
+        "is_specialized": False,
+        "title": "Qwen 3.7 Flash",
+        "description": "Fast 1M-context multimodal reasoning model with vision and tool calling.",
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "tools": True,
+        "reasoning": True,
+        "supported_parameters": [
+            "max_tokens",
+            "max_completion_tokens",
+            "tools",
+            "reasoning_effort",
+        ],
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000001",
+            "promptCachedTokens": "0.00000002",
+            "completionTextTokens": "0.0000004",
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 50},
+    },
+    {
+        "name": "community/Saauf/nemotron-3.5-super-vl",
+        "aliases": ["Saauf/nemotron-3.5-super-vl"],
+        "category": "text",
+        "publisher": "Saauf",
+        "community": True,
+        "paid_only": False,
+        "is_specialized": False,
+        "title": "Nemotron 3.5 Super VL",
+        "description": "1M-context vision-language reasoning model with tool calling.",
+        "input_modalities": ["text", "image", "video"],
+        "output_modalities": ["text"],
+        "tools": True,
+        "reasoning": True,
+        "supported_parameters": [
+            "max_tokens",
+            "max_completion_tokens",
+            "tools",
+            "reasoning_effort",
+        ],
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000005",
+            "promptCachedTokens": "0.0000003",
+            "completionTextTokens": "0.0000009",
+        },
+        "health": {"status": "healthy", "success_rate": 96.0, "requests": 50},
+    },
+    {
+        "name": "community/Saauf/laguna-xs-2.1",
+        "aliases": ["Saauf/laguna-xs-2.1"],
+        "category": "text",
+        "publisher": "Saauf",
+        "community": True,
+        "paid_only": False,
+        "is_specialized": False,
+        "title": "Laguna XS 2.1",
+        "description": "Poolside's small, fast Laguna coding model with tool calling.",
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "tools": True,
+        "reasoning": False,
+        "supported_parameters": ["max_tokens", "max_completion_tokens", "tools"],
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000004",
+            "promptCachedTokens": "0.0000002",
+            "completionTextTokens": "0.0000009",
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 50},
+    },
+    {
+        "name": "community/Saauf/minimax-m3.1-flash",
+        "aliases": ["Saauf/minimax-m3.1-flash"],
+        "category": "text",
+        "publisher": "Saauf",
+        "community": True,
+        "paid_only": False,
+        "is_specialized": False,
+        "title": "MiniMax M3.1 Flash",
+        "description": "1M-context multimodal reasoning model with vision and tool calling.",
+        "input_modalities": ["text", "image", "video"],
+        "output_modalities": ["text"],
+        "tools": True,
+        "reasoning": True,
+        "supported_parameters": [
+            "max_tokens",
+            "max_completion_tokens",
+            "tools",
+            "reasoning_effort",
+        ],
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000004",
+            "promptCachedTokens": "0.0000002",
+            "completionTextTokens": "0.0000006",
+        },
+        "health": {"status": "healthy", "success_rate": 98.0, "requests": 50},
+    },
+    # Curated community QUEST text models (allowlisted in ALLOWED_COMMUNITY_MODELS)
+    {
+        "name": "community/YoannDev90/qwen3.7-flash",
+        "aliases": ["YoannDev90/qwen3.7-flash"],
+        "category": "text",
+        "publisher": "YoannDev90",
+        "community": True,
+        "paid_only": False,
+        "is_specialized": False,
+        "title": "Qwen 3.7 Flash",
+        "description": "Fast 1M-context multimodal reasoning model with vision and tool calling.",
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "tools": True,
+        "reasoning": True,
+        "supported_parameters": ["max_tokens", "max_completion_tokens", "tools", "reasoning_effort"],
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000001",
+            "promptCachedTokens": "0.00000002",
+            "completionTextTokens": "0.0000004",
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 50},
+    },
+    {
+        "name": "community/Saauf/nemotron-3.5-super-vl",
+        "aliases": ["Saauf/nemotron-3.5-super-vl"],
+        "category": "text",
+        "publisher": "Saauf",
+        "community": True,
+        "paid_only": False,
+        "is_specialized": False,
+        "title": "Nemotron 3.5 Super VL",
+        "description": "1M-context vision-language reasoning model with tool calling.",
+        "input_modalities": ["text", "image", "video"],
+        "output_modalities": ["text"],
+        "tools": True,
+        "reasoning": True,
+        "supported_parameters": ["max_tokens", "max_completion_tokens", "tools", "reasoning_effort"],
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000005",
+            "promptCachedTokens": "0.0000003",
+            "completionTextTokens": "0.0000009",
+        },
+        "health": {"status": "healthy", "success_rate": 96.0, "requests": 50},
+    },
+    {
+        "name": "community/Saauf/laguna-xs-2.1",
+        "aliases": ["Saauf/laguna-xs-2.1"],
+        "category": "text",
+        "publisher": "Saauf",
+        "community": True,
+        "paid_only": False,
+        "is_specialized": False,
+        "title": "Laguna XS 2.1",
+        "description": "Poolside's small, fast Laguna coding model with tool calling.",
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "tools": True,
+        "reasoning": False,
+        "supported_parameters": ["max_tokens", "max_completion_tokens", "tools"],
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000004",
+            "promptCachedTokens": "0.0000002",
+            "completionTextTokens": "0.0000009",
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 50},
+    },
+    {
+        "name": "community/Saauf/minimax-m3.1-flash",
+        "aliases": ["Saauf/minimax-m3.1-flash"],
+        "category": "text",
+        "publisher": "Saauf",
+        "community": True,
+        "paid_only": False,
+        "is_specialized": False,
+        "title": "MiniMax M3.1 Flash",
+        "description": "1M-context multimodal reasoning model with vision and tool calling.",
+        "input_modalities": ["text", "image", "video"],
+        "output_modalities": ["text"],
+        "tools": True,
+        "reasoning": True,
+        "supported_parameters": ["max_tokens", "max_completion_tokens", "tools", "reasoning_effort"],
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000004",
+            "promptCachedTokens": "0.0000002",
+            "completionTextTokens": "0.0000006",
+        },
+        "health": {"status": "healthy", "success_rate": 98.0, "requests": 50},
+    },
     # Safety specialized model (truly FREE)
     {
         "name": "qwen/qwen3guard-gen-8b",
@@ -861,8 +1077,8 @@ def classify_access_tier(raw: dict[str, Any]) -> str:
 
 
 def is_model_within_budget(raw: dict[str, Any]) -> bool:
-    """Enforce Urch's official FREE+QUEST policy and per-modality cost ceilings."""
-    if raw.get("community", False):
+    """Enforce Urch's FREE+QUEST policy (official + allowlisted community) and cost ceilings."""
+    if raw.get("community", False) and raw.get("name") not in ALLOWED_COMMUNITY_MODELS:
         return False
     if raw.get("paid_only", False):
         return False
