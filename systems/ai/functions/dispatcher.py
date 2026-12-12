@@ -12,6 +12,7 @@ from systems.ai.cloud_sandbox import cloud_sandbox_manager
 from systems.ai.functions.audio_gen import generate_audio
 from systems.ai.functions.code_interpreter import run_sandboxed_python
 from systems.ai.functions.forum_post import create_forum_post
+from systems.ai.functions.generative_ui import build_generative_ui
 from systems.ai.functions.image_gen import generate_image
 from systems.ai.functions.web_fetch import fetch_webpage
 from systems.ai.functions.web_search import web_search
@@ -305,6 +306,41 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 turn_id=context.get("turn_id"),
             )
             return output_text, None
+
+        elif tool_name == "render_ui":
+            bot = context.get("bot")
+            safeguard_func = (
+                getattr(bot, "check_safeguard", check_safeguard) if bot else check_safeguard
+            )
+            preview = json.dumps(args, ensure_ascii=False)[:1800]
+            sg = await evaluate_safeguard(
+                safeguard_func, [], f"render_ui: {preview}", "", fail_closed=False
+            )
+            if is_unsafe_verdict(sg):
+                reason = sg.get("reasoning", "UI content flagged as unsafe.")
+                policy = sg.get("violated_policy", "Unspecified policy.")
+                return (
+                    f"Error: Interactive UI blocked by safeguard policy ({policy}): {reason}",
+                    None,
+                )
+
+            try:
+                embed, view = build_generative_ui(args, owner_id=context.get("user_id"))
+            except ValueError as ve:
+                return f"Error: Invalid render_ui spec: {ve}", None
+
+            prev_payload = context.get("ui_payload")
+            if isinstance(prev_payload, dict) and prev_payload.get("view") is not None:
+                prev_payload["view"].stop()
+
+            context["ui_payload"] = {"embed": embed, "view": view}
+            page_count = len(view.pages)
+            comp_count = len(view.children)
+            return (
+                f"Interactive UI queued ({page_count} page(s), {comp_count} active control(s), "
+                f"public={view.public}). Keep your final text brief and do not repeat the embed.",
+                view,
+            )
 
         else:
             return f"Error: Unknown tool '{tool_name}'.", None

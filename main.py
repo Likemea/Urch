@@ -971,8 +971,13 @@ async def on_message(message):
                             else (raw or trace_footer)
                         )
                         files_to_send = response.get("files", [])
+                        ui_payload = response.get("ui_payload")
+                        ui_embed = ui_payload.get("embed") if isinstance(ui_payload, dict) else None
+                        ui_view = ui_payload.get("view") if isinstance(ui_payload, dict) else None
 
                         if response.get("stopped"):
+                            if ui_view is not None:
+                                ui_view.stop()
                             await reply_via_status(
                                 status_msg, message.channel, rendered or "⏹️ Stopped."
                             )
@@ -987,6 +992,8 @@ async def on_message(message):
                             blocked = is_unsafe_verdict(safeguard_result)
 
                         if blocked:
+                            if ui_view is not None:
+                                ui_view.stop()
                             warning_text = "Sorry, something went wrong. Please try again."
 
                             sent_ids = await reply_via_status(
@@ -1017,24 +1024,33 @@ async def on_message(message):
                                 reference=message,
                                 mention_author=False,
                                 files=files_to_send,
+                                embed=ui_embed,
+                                view=ui_view,
                             )
+                            if ui_view is not None and sent_msgs:
+                                ui_view.message = sent_msgs[0]
                             sent_ids = [m.id for m in sent_msgs]
                         else:
                             chunks = split_message(rendered)
                             if not chunks:
-                                chunks = ["*(Empty response)*"]
+                                chunks = [""] if ui_embed is not None else ["*(Empty response)*"]
                             try:
                                 if status_msg:
+                                    edit_kwargs = {
+                                        "content": chunks[0],
+                                        "view": ui_view,
+                                        "allowed_mentions": NO_MENTIONS,
+                                    }
+                                    if ui_embed is not None:
+                                        edit_kwargs["embed"] = ui_embed
                                     try:
-                                        await status_msg.edit(
-                                            content=chunks[0],
-                                            view=None,
-                                            allowed_mentions=NO_MENTIONS,
-                                        )
+                                        await status_msg.edit(**edit_kwargs)
                                     except TypeError:
                                         await status_msg.edit(
                                             content=chunks[0], allowed_mentions=NO_MENTIONS
                                         )
+                                    if ui_view is not None:
+                                        ui_view.message = status_msg
                                     sent_msgs = [status_msg]
                                     for chunk in chunks[1:]:
                                         extra_msg = await message.channel.send(
@@ -1048,7 +1064,11 @@ async def on_message(message):
                                         content=rendered,
                                         reference=message,
                                         mention_author=False,
+                                        embed=ui_embed,
+                                        view=ui_view,
                                     )
+                                    if ui_view is not None and sent_msgs:
+                                        ui_view.message = sent_msgs[0]
                                     sent_ids = [m.id for m in sent_msgs]
                             except Exception:
                                 sent_msgs = await send_long_message(
@@ -1056,7 +1076,11 @@ async def on_message(message):
                                     content=rendered,
                                     reference=message,
                                     mention_author=False,
+                                    embed=ui_embed,
+                                    view=ui_view,
                                 )
+                                if ui_view is not None and sent_msgs:
+                                    ui_view.message = sent_msgs[0]
                                 sent_ids = [m.id for m in sent_msgs]
 
                         await append_message_for_context(
@@ -1253,11 +1277,17 @@ async def on_raw_reaction_add(payload):
                         new_content = response.get("display_response", response.get("raw_response"))
                         raw = response["raw_response"]
                         files_to_send = response.get("files", [])
+                        ui_payload = response.get("ui_payload")
+                        ui_embed = ui_payload.get("embed") if isinstance(ui_payload, dict) else None
+                        ui_view = ui_payload.get("view") if isinstance(ui_payload, dict) else None
 
                         if response.get("stopped"):
+                            if ui_view is not None:
+                                ui_view.stop()
                             await message.edit(
                                 content=(new_content or "⏹️ Stopped.").strip(),
                                 attachments=[],
+                                embed=None,
                                 view=None,
                                 allowed_mentions=NO_MENTIONS,
                             )
@@ -1276,10 +1306,13 @@ async def on_raw_reaction_add(payload):
                             blocked = is_unsafe_verdict(safeguard_result)
 
                         if blocked:
+                            if ui_view is not None:
+                                ui_view.stop()
                             warning_text = "Sorry, something went wrong. Please try again."
                             await message.edit(
                                 content=warning_text,
                                 attachments=[],
+                                embed=None,
                                 view=None,
                                 allowed_mentions=NO_MENTIONS,
                             )
@@ -1294,26 +1327,28 @@ async def on_raw_reaction_add(payload):
                             return
 
                         if not new_content or not new_content.strip():
-                            new_content = fails[7]
+                            new_content = "" if ui_embed is not None else fails[7]
 
                         sent_ids = [message.id]
                         chunks = split_message(new_content)
                         if not chunks:
-                            chunks = ["*(Empty response)*"]
+                            chunks = [""] if ui_embed is not None else ["*(Empty response)*"]
 
                         if files_to_send:
                             try:
                                 await message.edit(
                                     content=chunks[0],
                                     attachments=files_to_send,
-                                    view=None,
+                                    embed=ui_embed,
+                                    view=ui_view,
                                     allowed_mentions=NO_MENTIONS,
                                 )
                             except Exception:
                                 await message.edit(
                                     content=chunks[0],
                                     attachments=[],
-                                    view=None,
+                                    embed=ui_embed,
+                                    view=ui_view,
                                     allowed_mentions=NO_MENTIONS,
                                 )
                                 extra_file_msg = await message.channel.send(
@@ -1327,9 +1362,12 @@ async def on_raw_reaction_add(payload):
                             await message.edit(
                                 content=chunks[0],
                                 attachments=[],
-                                view=None,
+                                embed=ui_embed,
+                                view=ui_view,
                                 allowed_mentions=NO_MENTIONS,
                             )
+                        if ui_view is not None:
+                            ui_view.message = message
 
                         for chunk in chunks[1:]:
                             extra_msg = await message.channel.send(
@@ -1392,37 +1430,36 @@ def split_message(message, limit=2000):
 
 
 async def send_long_message(
-    channel, content, reference=None, mention_author=False, file=None, files=None
+    channel,
+    content,
+    reference=None,
+    mention_author=False,
+    file=None,
+    files=None,
+    embed=None,
+    view=None,
 ):
     sent_messages = []
     chunks = split_message(content)
     if not chunks:
-        chunks = ["*(Empty response)*"]
+        chunks = [None] if embed is not None else ["*(Empty response)*"]
     for i, chunk in enumerate(chunks):
         if i == 0:
+            kwargs = {
+                "content": chunk,
+                "reference": reference,
+                "mention_author": mention_author,
+                "allowed_mentions": NO_MENTIONS,
+            }
             if files:
-                msg = await channel.send(
-                    content=chunk,
-                    reference=reference,
-                    mention_author=mention_author,
-                    files=files,
-                    allowed_mentions=NO_MENTIONS,
-                )
+                kwargs["files"] = files
             elif file:
-                msg = await channel.send(
-                    content=chunk,
-                    reference=reference,
-                    mention_author=mention_author,
-                    file=file,
-                    allowed_mentions=NO_MENTIONS,
-                )
-            else:
-                msg = await channel.send(
-                    content=chunk,
-                    reference=reference,
-                    mention_author=mention_author,
-                    allowed_mentions=NO_MENTIONS,
-                )
+                kwargs["file"] = file
+            if embed is not None:
+                kwargs["embed"] = embed
+            if view is not None:
+                kwargs["view"] = view
+            msg = await channel.send(**kwargs)
             sent_messages.append(msg)
         else:
             msg = await channel.send(content=chunk, allowed_mentions=NO_MENTIONS)

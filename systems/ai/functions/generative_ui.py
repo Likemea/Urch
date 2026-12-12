@@ -1,0 +1,834 @@
+# systems/ai/functions/generative_ui.py
+"""Declarative Discord Embed + View builder for LLM-generated interactive UIs."""
+
+from __future__ import annotations
+
+import random
+import re
+from collections import OrderedDict
+from contextlib import suppress
+from typing import Any
+from urllib.parse import urlparse
+
+import discord
+
+MAX_PAGES = 10
+MAX_COMPONENTS = 25
+MAX_FIELDS = 15
+MAX_SELECT_OPTIONS = 25
+MAX_STATE_KEYS = 20
+MAX_ACTIVE_VIEWS = 64
+DEFAULT_TIMEOUT = 300
+MIN_TIMEOUT = 30
+MAX_TIMEOUT = 600
+
+_NO_MENTIONS = discord.AllowedMentions.none()
+_VAR_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+_HEX_COLOR_RE = re.compile(r"^(?:#|0x)?([0-9a-fA-F]{6})$")
+
+NAMED_COLORS: dict[str, int] = {
+    "blurple": 0x5865F2,
+    "blue": 0x3498DB,
+    "green": 0x2ECC71,
+    "red": 0xE74C3C,
+    "gold": 0xF1C40F,
+    "yellow": 0xF1C40F,
+    "orange": 0xE67E22,
+    "purple": 0x9B59B6,
+    "pink": 0xE91E63,
+    "teal": 0x1ABC9C,
+    "cyan": 0x00BCD4,
+    "dark": 0x2B2D31,
+    "gray": 0x95A5A6,
+    "grey": 0x95A5A6,
+    "white": 0xFFFFFF,
+}
+
+BUTTON_STYLES: dict[str, discord.ButtonStyle] = {
+    "primary": discord.ButtonStyle.primary,
+    "blurple": discord.ButtonStyle.primary,
+    "blue": discord.ButtonStyle.primary,
+    "secondary": discord.ButtonStyle.secondary,
+    "gray": discord.ButtonStyle.secondary,
+    "grey": discord.ButtonStyle.secondary,
+    "success": discord.ButtonStyle.success,
+    "green": discord.ButtonStyle.success,
+    "danger": discord.ButtonStyle.danger,
+    "red": discord.ButtonStyle.danger,
+    "link": discord.ButtonStyle.link,
+}
+
+VALID_ACTIONS = frozenset(
+    {"goto", "reply", "set_state", "increment", "toggle", "vote", "quiz", "link"}
+)
+
+# Bounded active view registry prevents unbounded RAM growth on e2-micro.
+_ACTIVE_VIEWS: OrderedDict[int, GenerativeUIView] = OrderedDict()
+
+
+def _truncate(text: Any, limit: int) -> str:
+    s = str(text if text is not None else "").strip()
+    if len(s) <= limit:
+        return s
+    return s[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _parse_color(raw: Any) -> discord.Color:
+    if isinstance(raw, discord.Color):
+        return raw
+    if isinstance(raw, int) and 0 <= raw <= 0xFFFFFF:
+        return discord.Color(raw)
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in NAMED_COLORS:
+            return discord.Color(NAMED_COLORS[cleaned])
+        match = _HEX_COLOR_RE.match(cleaned)
+        if match:
+            return discord.Color(int(match.group(1), 16))
+    return discord.Color.blurple()
+
+
+def _safe_http_url(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    url = raw.strip()
+    if not url or len(url) > 2048:
+        return None
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return url
+
+
+def _render_template(text: Any, state: dict[str, Any]) -> str:
+    raw = str(text if text is not None else "")
+    if "{" not in raw:
+        return raw
+
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key not in state:
+            return match.group(0)
+        val = state[key]
+        if isinstance(val, float) and val.is_integer():
+            return str(int(val))
+        return str(val)
+
+    return _VAR_RE.sub(_replace, raw)
+
+
+def _normalize_primitive(val: Any) -> str | int | float | bool:
+    if isinstance(val, (bool, int, float)):
+        return val
+    if val is None:
+        return ""
+    return _truncate(val, 200)
+
+
+def _normalize_component(raw: Any, idx: int) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+
+    comp_type = str(raw.get("type") or "button").strip().lower()
+    row = raw.get("row")
+    if row is not None:
+        try:
+            row = max(0, min(4, int(row)))
+        except (TypeError, ValueError):
+            row = None
+
+    if comp_type == "select":
+        raw_opts = raw.get("options")
+        if not isinstance(raw_opts, list) or not raw_opts:
+            return None
+        options: list[dict[str, Any]] = []
+        seen_values: set[str] = set()
+        for opt_idx, opt in enumerate(raw_opts[:MAX_SELECT_OPTIONS]):
+            if not isinstance(opt, dict):
+                continue
+            label = _truncate(opt.get("label") or opt.get("value") or f"Option {opt_idx + 1}", 100)
+            if not label:
+                continue
+            value = _truncate(opt.get("value") or f"opt_{opt_idx}", 100)
+            if value in seen_values:
+                value = _truncate(f"{value}_{opt_idx}", 100)
+            seen_values.add(value)
+            entry: dict[str, Any] = {
+                "label": label,
+                "value": value,
+                "description": _truncate(opt["description"], 100)
+                if opt.get("description")
+                else None,
+                "emoji": _truncate(opt["emoji"], 32) if opt.get("emoji") else None,
+            }
+            for k in (
+                "action",
+                "target",
+                "goto",
+                "text",
+                "reply",
+                "ephemeral",
+                "updates",
+                "set_state",
+                "key",
+                "delta",
+                "min",
+                "max",
+                "on_value",
+                "off_value",
+                "correct",
+                "feedback",
+                "points",
+                "next_page",
+            ):
+                if k in opt:
+                    entry[k] = opt[k]
+            options.append(entry)
+        if not options:
+            return None
+        return {
+            "type": "select",
+            "placeholder": _truncate(raw.get("placeholder") or "Choose an option...", 100),
+            "disabled": bool(raw.get("disabled", False)),
+            "row": row,
+            "options": options,
+        }
+
+    # Default: button
+    action = str(raw.get("action") or "").strip().lower()
+    if not action:
+        if raw.get("url"):
+            action = "link"
+        elif raw.get("target") is not None or raw.get("goto") is not None:
+            action = "goto"
+        elif raw.get("correct") is not None:
+            action = "quiz"
+        elif raw.get("option") is not None:
+            action = "vote"
+        elif raw.get("updates") is not None:
+            action = "set_state"
+        elif raw.get("delta") is not None:
+            action = "increment"
+        elif raw.get("on_value") is not None or raw.get("off_value") is not None:
+            action = "toggle"
+        else:
+            action = "reply"
+
+    if action not in VALID_ACTIONS:
+        action = "reply"
+
+    url = _safe_http_url(raw.get("url")) if action == "link" else None
+    if action == "link" and not url:
+        return None
+
+    label = _truncate(raw.get("label") or f"Button {idx + 1}", 80)
+    emoji = _truncate(raw["emoji"], 32) if raw.get("emoji") else None
+    if not label and not emoji:
+        label = f"Button {idx + 1}"
+
+    style_key = "link" if action == "link" else str(raw.get("style") or "secondary").strip().lower()
+    if style_key == "link" and action != "link":
+        style_key = "secondary"
+
+    comp: dict[str, Any] = {
+        "type": "button",
+        "label": label,
+        "emoji": emoji,
+        "style": style_key if style_key in BUTTON_STYLES else "secondary",
+        "disabled": bool(raw.get("disabled", False)),
+        "row": row,
+        "action": action,
+        "url": url,
+    }
+    for k in (
+        "target",
+        "goto",
+        "text",
+        "reply",
+        "ephemeral",
+        "updates",
+        "key",
+        "delta",
+        "min",
+        "max",
+        "on_value",
+        "off_value",
+        "on_label",
+        "off_label",
+        "option",
+        "allow_multiple",
+        "correct",
+        "feedback",
+        "points",
+        "next_page",
+    ):
+        if k in raw:
+            comp[k] = raw[k]
+    if action == "vote" and not comp.get("option"):
+        comp["option"] = label
+    return comp
+
+
+def _normalize_page(raw: Any, idx: int) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raw = {}
+    page_id = _truncate(raw.get("id") or f"page_{idx}", 64) or f"page_{idx}"
+    fields: list[dict[str, Any]] = []
+    raw_fields = raw.get("fields")
+    if isinstance(raw_fields, list):
+        for f in raw_fields[:MAX_FIELDS]:
+            if not isinstance(f, dict):
+                continue
+            name = _truncate(f.get("name"), 256)
+            value = _truncate(f.get("value"), 1024)
+            if name and value:
+                fields.append(
+                    {"name": name, "value": value, "inline": bool(f.get("inline", False))}
+                )
+
+    page_components: list[dict[str, Any]] = []
+    if isinstance(raw.get("components"), list):
+        for c_idx, c in enumerate(raw["components"][:MAX_COMPONENTS]):
+            norm = _normalize_component(c, c_idx)
+            if norm:
+                page_components.append(norm)
+
+    return {
+        "id": page_id,
+        "title": _truncate(raw.get("title"), 256) if raw.get("title") else "",
+        "description": _truncate(raw.get("description"), 4000) if raw.get("description") else "",
+        "color": raw.get("color"),
+        "footer": _truncate(raw.get("footer"), 2048) if raw.get("footer") else "",
+        "thumbnail": _safe_http_url(raw.get("thumbnail")),
+        "image": _safe_http_url(raw.get("image")),
+        "fields": fields,
+        "components": page_components,
+    }
+
+
+def normalize_ui_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize an LLM-provided UI spec into a safe internal structure."""
+    if not isinstance(spec, dict):
+        raise ValueError("UI spec must be a JSON object.")
+
+    raw_pages = spec.get("pages")
+    pages: list[dict[str, Any]] = []
+    if isinstance(raw_pages, list) and raw_pages:
+        for idx, p in enumerate(raw_pages[:MAX_PAGES]):
+            pages.append(_normalize_page(p, idx))
+    else:
+        raw_embed = spec.get("embed")
+        if isinstance(raw_embed, dict):
+            pages.append(_normalize_page(raw_embed, 0))
+        else:
+            # Forgiving fallback when top-level title/description/fields are passed directly.
+            pages.append(_normalize_page(spec, 0))
+
+    shared_components: list[dict[str, Any]] = []
+    if isinstance(spec.get("components"), list):
+        for idx, c in enumerate(spec["components"][:MAX_COMPONENTS]):
+            norm = _normalize_component(c, idx)
+            if norm:
+                shared_components.append(norm)
+
+    has_embed_content = any(
+        p["title"] or p["description"] or p["fields"] or p["image"] for p in pages
+    )
+    has_components = bool(shared_components) or any(p["components"] for p in pages)
+    if not has_embed_content and not has_components:
+        raise ValueError(
+            "UI spec needs at least an embed (title/description/fields) or one valid component."
+        )
+
+    raw_state = spec.get("state")
+    state: dict[str, str | int | float | bool] = {}
+    if isinstance(raw_state, dict):
+        for k, v in list(raw_state.items())[:MAX_STATE_KEYS]:
+            key = str(k).strip()
+            if key and re.fullmatch(r"[a-zA-Z0-9_]+", key):
+                state[key] = _normalize_primitive(v)
+
+    has_vote = any(
+        c.get("action") == "vote"
+        for c in shared_components + [comp for p in pages for comp in p["components"]]
+    )
+    if "public" in spec and spec["public"] is not None:
+        public = bool(spec["public"])
+    else:
+        public = has_vote
+
+    try:
+        timeout = int(spec.get("timeout", DEFAULT_TIMEOUT))
+    except (TypeError, ValueError):
+        timeout = DEFAULT_TIMEOUT
+    timeout = max(MIN_TIMEOUT, min(MAX_TIMEOUT, timeout))
+
+    return {
+        "pages": pages,
+        "components": shared_components,
+        "state": state,
+        "public": public,
+        "timeout": timeout,
+        "has_vote": has_vote,
+    }
+
+
+def _pack_rows(components: list[dict[str, Any]]) -> list[tuple[dict[str, Any], int]]:
+    """Assign valid Discord rows (0..4), respecting 5 buttons or 1 select per row."""
+    row_widths = [0, 0, 0, 0, 0]
+    packed: list[tuple[dict[str, Any], int]] = []
+
+    for comp in components[:MAX_COMPONENTS]:
+        width = 5 if comp["type"] == "select" else 1
+        preferred = comp.get("row")
+        chosen_row: int | None = None
+
+        if isinstance(preferred, int) and 0 <= preferred <= 4:
+            if row_widths[preferred] + width <= 5:
+                chosen_row = preferred
+
+        if chosen_row is None:
+            for r in range(5):
+                if row_widths[r] + width <= 5:
+                    chosen_row = r
+                    break
+
+        if chosen_row is None:
+            break
+
+        row_widths[chosen_row] += width
+        packed.append((comp, chosen_row))
+
+    return packed
+
+
+def _render_poll_bar(count: int, total: int, width: int = 10) -> str:
+    pct = int(round((count / total) * 100)) if total > 0 else 0
+    filled = int(round((count / total) * width)) if total > 0 else 0
+    return f"`{'█' * filled}{'░' * (width - filled)}` {pct}% ({count})"
+
+
+def _safe_num(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _register_view(view: GenerativeUIView) -> None:
+    vid = id(view)
+    _ACTIVE_VIEWS[vid] = view
+    _ACTIVE_VIEWS.move_to_end(vid)
+    while len(_ACTIVE_VIEWS) > MAX_ACTIVE_VIEWS:
+        _, oldest = _ACTIVE_VIEWS.popitem(last=False)
+        oldest.stop()
+
+
+def _unregister_view(view: GenerativeUIView) -> None:
+    _ACTIVE_VIEWS.pop(id(view), None)
+
+
+class _GenButton(discord.ui.Button):
+    def __init__(self, ui_view: GenerativeUIView, comp: dict[str, Any], row: int):
+        self.ui_view = ui_view
+        self.comp = comp
+
+        label = ui_view.resolve_button_label(comp)
+        style = BUTTON_STYLES.get(comp["style"], discord.ButtonStyle.secondary)
+        kwargs: dict[str, Any] = {
+            "label": _truncate(label, 80) if label else None,
+            "style": style,
+            "disabled": bool(comp.get("disabled", False)),
+            "row": row,
+        }
+        if comp.get("emoji"):
+            kwargs["emoji"] = comp["emoji"]
+        if comp["action"] == "link":
+            kwargs["url"] = comp["url"]
+            kwargs["style"] = discord.ButtonStyle.link
+        super().__init__(**kwargs)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.ui_view.handle_action(interaction, self.comp)
+
+
+class _GenSelect(discord.ui.Select):
+    def __init__(self, ui_view: GenerativeUIView, comp: dict[str, Any], row: int):
+        self.ui_view = ui_view
+        self.comp = comp
+        self.option_map: dict[str, dict[str, Any]] = {}
+
+        discord_options: list[discord.SelectOption] = []
+        for opt in comp["options"]:
+            self.option_map[opt["value"]] = opt
+            opt_kwargs: dict[str, Any] = {
+                "label": _truncate(ui_view.render_text(opt["label"]), 100) or opt["value"],
+                "value": opt["value"],
+            }
+            if opt.get("description"):
+                opt_kwargs["description"] = _truncate(ui_view.render_text(opt["description"]), 100)
+            if opt.get("emoji"):
+                opt_kwargs["emoji"] = opt["emoji"]
+            discord_options.append(discord.SelectOption(**opt_kwargs))
+
+        super().__init__(
+            placeholder=_truncate(ui_view.render_text(comp["placeholder"]), 100),
+            min_values=1,
+            max_values=1,
+            options=discord_options,
+            disabled=bool(comp.get("disabled", False)),
+            row=row,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        selected = self.values[0] if self.values else None
+        opt = self.option_map.get(selected) if selected is not None else None
+        if not opt:
+            await interaction.response.defer()
+            return
+        await self.ui_view.handle_action(interaction, opt)
+
+
+class GenerativeUIView(discord.ui.View):
+    """Stateful declarative View backing an LLM-generated Discord embed and controls."""
+
+    def __init__(self, spec: dict[str, Any], *, owner_id: str | None = None):
+        self.spec = normalize_ui_spec(spec)
+        super().__init__(timeout=self.spec["timeout"])
+        self.owner_id = str(owner_id) if owner_id is not None else None
+        self.public: bool = self.spec["public"]
+        self.pages: list[dict[str, Any]] = self.spec["pages"]
+        self.shared_components: list[dict[str, Any]] = self.spec["components"]
+        self.state: dict[str, Any] = dict(self.spec["state"])
+        self.current_page_idx: int = 0
+        self.votes: dict[str, set[str]] = {}
+        self.answered_pages: set[str] = set()
+        self.message: discord.Message | None = None
+
+        self._init_vote_buckets()
+        self._normalize_quiz_pages()
+        self.rebuild_components()
+        _register_view(self)
+
+    def _init_vote_buckets(self) -> None:
+        for comp in self._all_components():
+            if comp.get("action") == "vote":
+                opt = str(comp.get("option") or comp.get("label") or "")
+                if opt:
+                    self.votes.setdefault(opt, set())
+
+    def _normalize_quiz_pages(self) -> None:
+        """Prevent LLMs from telegraphing quiz answers via button color or always-first order."""
+        for page in self.pages:
+            quiz_indices = [
+                i
+                for i, c in enumerate(page["components"])
+                if c.get("type") == "button" and c.get("action") == "quiz"
+            ]
+            if len(quiz_indices) < 2:
+                continue
+            quiz_buttons = [page["components"][i] for i in quiz_indices]
+            styles = {b.get("style") for b in quiz_buttons}
+            if len(styles) > 1 or styles <= {"success", "danger"}:
+                for b in quiz_buttons:
+                    b["style"] = "secondary"
+            random.shuffle(quiz_buttons)
+            for idx, btn in zip(quiz_indices, quiz_buttons, strict=True):
+                page["components"][idx] = btn
+
+    def _all_components(self) -> list[dict[str, Any]]:
+        items = list(self.shared_components)
+        for p in self.pages:
+            items.extend(p["components"])
+        return items
+
+    @property
+    def current_page(self) -> dict[str, Any]:
+        self.current_page_idx = max(0, min(self.current_page_idx, len(self.pages) - 1))
+        return self.pages[self.current_page_idx]
+
+    def _template_context(self) -> dict[str, Any]:
+        ctx: dict[str, Any] = dict(self.state)
+        ctx["page"] = self.current_page_idx + 1
+        ctx["total_pages"] = len(self.pages)
+        total_votes = sum(len(v) for v in self.votes.values())
+        ctx["total_votes"] = total_votes
+        if self.votes:
+            lines = [
+                f"**{opt}** — {_render_poll_bar(len(voters), total_votes)}"
+                for opt, voters in self.votes.items()
+            ]
+            ctx["poll_results"] = "\n".join(lines)
+            for opt, voters in self.votes.items():
+                slug = re.sub(r"[^a-zA-Z0-9_]+", "_", opt.lower()).strip("_")
+                if slug:
+                    ctx[f"vote_{slug}"] = len(voters)
+        return ctx
+
+    def render_text(self, text: Any) -> str:
+        return _render_template(text, self._template_context())
+
+    def resolve_button_label(self, comp: dict[str, Any]) -> str:
+        if comp.get("action") == "toggle" and comp.get("key"):
+            key = str(comp["key"])
+            on_val = comp.get("on_value", True)
+            is_on = self.state.get(key) == on_val
+            if is_on and comp.get("on_label"):
+                return self.render_text(comp["on_label"])
+            if not is_on and comp.get("off_label"):
+                return self.render_text(comp["off_label"])
+        return self.render_text(comp.get("label", ""))
+
+    def build_embed(self) -> discord.Embed:
+        page = self.current_page
+        ctx = self._template_context()
+
+        title = _truncate(_render_template(page["title"], ctx), 256) if page["title"] else None
+        desc = (
+            _truncate(_render_template(page["description"], ctx), 4000)
+            if page["description"]
+            else None
+        )
+        embed = discord.Embed(
+            title=title or None,
+            description=desc or None,
+            color=_parse_color(page["color"]),
+        )
+        for field in page["fields"]:
+            fname = _truncate(_render_template(field["name"], ctx), 256)
+            fval = _truncate(_render_template(field["value"], ctx), 1024)
+            if fname and fval:
+                embed.add_field(name=fname, value=fval, inline=field["inline"])
+
+        # Auto-append live poll results when vote buttons exist and template didn't inline them.
+        if self.votes and "{poll_results}" not in (page["description"] or ""):
+            already_in_fields = any("{poll_results}" in f["value"] for f in page["fields"])
+            if not already_in_fields and len(embed.fields) < MAX_FIELDS:
+                embed.add_field(
+                    name=f"Votes ({ctx['total_votes']})",
+                    value=_truncate(ctx["poll_results"], 1024),
+                    inline=False,
+                )
+
+        if page["thumbnail"]:
+            embed.set_thumbnail(url=page["thumbnail"])
+        if page["image"]:
+            embed.set_image(url=page["image"])
+
+        if page["footer"]:
+            embed.set_footer(text=_truncate(_render_template(page["footer"], ctx), 2048))
+        elif len(self.pages) > 1:
+            embed.set_footer(text=f"Page {self.current_page_idx + 1}/{len(self.pages)}")
+
+        return embed
+
+    def rebuild_components(self) -> None:
+        self.clear_items()
+        active_comps = list(self.current_page["components"]) + list(self.shared_components)
+        for comp, row in _pack_rows(active_comps):
+            try:
+                if comp["type"] == "select":
+                    self.add_item(_GenSelect(self, comp, row))
+                else:
+                    self.add_item(_GenButton(self, comp, row))
+            except Exception:
+                # Skip invalid emoji/component definitions rather than failing the whole view.
+                continue
+
+    def _resolve_target_page(self, target: Any) -> int | None:
+        if target is None or not self.pages:
+            return None
+        if isinstance(target, int):
+            return max(0, min(len(self.pages) - 1, target))
+        s = str(target).strip()
+        if s.lower() == "next":
+            return (self.current_page_idx + 1) % len(self.pages)
+        if s.lower() == "prev":
+            return (self.current_page_idx - 1) % len(self.pages)
+        for idx, p in enumerate(self.pages):
+            if p["id"] == s:
+                return idx
+        try:
+            idx_num = int(s)
+            return max(0, min(len(self.pages) - 1, idx_num))
+        except ValueError:
+            return None
+
+    async def _check_access(
+        self, interaction: discord.Interaction, *, is_vote: bool = False
+    ) -> bool:
+        if self.public or is_vote or self.owner_id is None:
+            return True
+        if str(interaction.user.id) == self.owner_id:
+            return True
+        await interaction.response.send_message("This isn't your menu.", ephemeral=True)
+        return False
+
+    async def handle_action(self, interaction: discord.Interaction, cfg: dict[str, Any]) -> None:
+        action = str(cfg.get("action") or "").strip().lower()
+        if not action:
+            if cfg.get("goto") is not None or cfg.get("target") is not None:
+                action = "goto"
+            elif cfg.get("correct") is not None:
+                action = "quiz"
+            elif cfg.get("updates") is not None or cfg.get("set_state") is not None:
+                action = "set_state"
+            elif cfg.get("delta") is not None:
+                action = "increment"
+            elif cfg.get("on_value") is not None or cfg.get("off_value") is not None:
+                action = "toggle"
+            else:
+                action = "reply"
+
+        if not await self._check_access(interaction, is_vote=(action == "vote")):
+            return
+
+        mutated = False
+        reply_text: str | None = None
+        reply_ephemeral = bool(cfg.get("ephemeral", True))
+
+        if action == "goto":
+            target = cfg.get("target") if cfg.get("target") is not None else cfg.get("goto")
+            idx = self._resolve_target_page(target)
+            if idx is not None and idx != self.current_page_idx:
+                self.current_page_idx = idx
+                mutated = True
+
+        elif action == "reply":
+            raw_text = cfg.get("text") if cfg.get("text") is not None else cfg.get("reply")
+            reply_text = self.render_text(raw_text or "Done.")
+
+        elif action == "set_state":
+            updates = cfg.get("updates") or cfg.get("set_state")
+            if isinstance(updates, dict):
+                for k, v in updates.items():
+                    key = str(k).strip()
+                    if (
+                        key
+                        and re.fullmatch(r"[a-zA-Z0-9_]+", key)
+                        and (key in self.state or len(self.state) < MAX_STATE_KEYS)
+                    ):
+                        self.state[key] = _normalize_primitive(v)
+                        mutated = True
+
+        elif action == "increment":
+            key = str(cfg.get("key") or "count").strip()
+            if (
+                key
+                and re.fullmatch(r"[a-zA-Z0-9_]+", key)
+                and (key in self.state or len(self.state) < MAX_STATE_KEYS)
+            ):
+                cur = _safe_num(self.state.get(key, 0), 0.0)
+                delta = _safe_num(cfg.get("delta", 1), 1.0)
+                nxt = cur + delta
+                if cfg.get("min") is not None:
+                    nxt = max(_safe_num(cfg["min"], nxt), nxt)
+                if cfg.get("max") is not None:
+                    nxt = min(_safe_num(cfg["max"], nxt), nxt)
+                self.state[key] = int(nxt) if float(nxt).is_integer() else round(nxt, 4)
+                mutated = True
+
+        elif action == "toggle":
+            key = str(cfg.get("key") or "toggled").strip()
+            if (
+                key
+                and re.fullmatch(r"[a-zA-Z0-9_]+", key)
+                and (key in self.state or len(self.state) < MAX_STATE_KEYS)
+            ):
+                on_val = _normalize_primitive(cfg.get("on_value", True))
+                off_val = _normalize_primitive(cfg.get("off_value", False))
+                self.state[key] = off_val if self.state.get(key) == on_val else on_val
+                mutated = True
+
+        elif action == "vote":
+            opt = str(cfg.get("option") or cfg.get("label") or "").strip()
+            uid = str(interaction.user.id)
+            allow_multiple = bool(cfg.get("allow_multiple", False))
+            if opt:
+                bucket = self.votes.setdefault(opt, set())
+                if uid in bucket:
+                    bucket.remove(uid)
+                else:
+                    if not allow_multiple:
+                        for other_opt, voters in self.votes.items():
+                            if other_opt != opt:
+                                voters.discard(uid)
+                    bucket.add(uid)
+                mutated = True
+
+        elif action == "quiz":
+            is_correct = bool(cfg.get("correct", False))
+            page_id = self.current_page["id"]
+            already_answered = page_id in self.answered_pages
+            points = int(_safe_num(cfg.get("points", 1), 1))
+            if not already_answered:
+                self.answered_pages.add(page_id)
+                self.state["answered"] = len(self.answered_pages)
+                if is_correct:
+                    cur_score = int(_safe_num(self.state.get("score", 0), 0))
+                    self.state["score"] = cur_score + points
+                self.state["last_result"] = "Correct" if is_correct else "Wrong"
+                mutated = True
+            feedback = self.render_text(
+                cfg.get("feedback") or ("Correct!" if is_correct else "Not quite.")
+            )
+            prefix = "✅ " if is_correct else "❌ "
+            if already_answered:
+                reply_text = f"{prefix}{feedback} *(already scored)*"
+            else:
+                reply_text = f"{prefix}{feedback}"
+            if cfg.get("next_page") is not None:
+                nxt_idx = self._resolve_target_page(cfg["next_page"])
+                if nxt_idx is not None and nxt_idx != self.current_page_idx:
+                    self.current_page_idx = nxt_idx
+                    mutated = True
+
+        # Optional chained navigation or reply for state-mutating actions.
+        if action in ("set_state", "increment", "toggle"):
+            if cfg.get("goto") is not None:
+                nxt_idx = self._resolve_target_page(cfg["goto"])
+                if nxt_idx is not None and nxt_idx != self.current_page_idx:
+                    self.current_page_idx = nxt_idx
+                    mutated = True
+            if cfg.get("reply") is not None and reply_text is None:
+                reply_text = self.render_text(cfg["reply"])
+
+        if mutated:
+            self.rebuild_components()
+            embed = self.build_embed()
+            await interaction.response.edit_message(embed=embed, view=self)
+            if reply_text:
+                with suppress(Exception):
+                    await interaction.followup.send(
+                        _truncate(reply_text, 1900),
+                        ephemeral=reply_ephemeral,
+                        allowed_mentions=_NO_MENTIONS,
+                    )
+        elif reply_text:
+            await interaction.response.send_message(
+                _truncate(reply_text, 1900),
+                ephemeral=reply_ephemeral,
+                allowed_mentions=_NO_MENTIONS,
+            )
+        else:
+            await interaction.response.defer()
+
+    async def on_timeout(self) -> None:
+        _unregister_view(self)
+        for child in self.children:
+            if isinstance(child, discord.ui.Button) and child.style == discord.ButtonStyle.link:
+                continue
+            if hasattr(child, "disabled"):
+                child.disabled = True
+        if self.message is not None:
+            with suppress(Exception):
+                await self.message.edit(view=self)
+
+
+def build_generative_ui(
+    spec: dict[str, Any], *, owner_id: str | None = None
+) -> tuple[discord.Embed, GenerativeUIView]:
+    """Validate spec and construct the initial (Embed, GenerativeUIView) pair."""
+    view = GenerativeUIView(spec, owner_id=owner_id)
+    embed = view.build_embed()
+    return embed, view

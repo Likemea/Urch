@@ -1,0 +1,238 @@
+# tests/ai/test_generative_ui.py
+"""Unit tests for declarative Generative UI (render_ui) engine, skill, and dispatcher."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import discord
+import pytest
+
+from systems.ai.functions import generative_ui as gen_ui
+from systems.ai.functions.dispatcher import dispatch_tool_call
+from systems.ai.functions.generative_ui import build_generative_ui
+from systems.ai.skills import skill_registry
+
+
+def _make_interaction(user_id: int = 111):
+    return SimpleNamespace(
+        user=SimpleNamespace(id=user_id),
+        response=SimpleNamespace(
+            send_message=AsyncMock(),
+            edit_message=AsyncMock(),
+            defer=AsyncMock(),
+        ),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+
+def test_generative_ui_skill_is_registered():
+    skill_registry.reload()
+    assert "generative-ui" in skill_registry.names()
+    skill = skill_registry.get("generative-ui")
+    assert skill is not None
+    assert "render_ui" in skill.body
+
+
+@pytest.mark.asyncio
+async def test_click_counter_and_state_interpolation():
+    spec = {
+        "embed": {
+            "title": "Clicker",
+            "description": "Count: {clicks} ({unknown_key})",
+            "color": "#1ABC9C",
+        },
+        "state": {"clicks": 0},
+        "components": [
+            {
+                "label": "+1 ({clicks})",
+                "style": "primary",
+                "action": "increment",
+                "key": "clicks",
+                "delta": 1,
+                "max": 2,
+            },
+            {
+                "label": "Reset",
+                "style": "secondary",
+                "action": "set_state",
+                "updates": {"clicks": 0},
+            },
+        ],
+    }
+
+    embed, view = build_generative_ui(spec, owner_id="111")
+    assert embed.title == "Clicker"
+    assert embed.description == "Count: 0 ({unknown_key})"
+    assert embed.color.value == 0x1ABC9C
+    assert len(view.children) == 2
+
+    # Non-owner rejected with standard anti-slop message.
+    stranger = _make_interaction(user_id=999)
+    await view.children[0].callback(stranger)
+    stranger.response.send_message.assert_awaited_once_with("This isn't your menu.", ephemeral=True)
+    assert view.state["clicks"] == 0
+
+    # Owner clicks +1 twice, clamped at max=2 on 3rd click.
+    owner = _make_interaction(user_id=111)
+    await view.children[0].callback(owner)
+    assert view.state["clicks"] == 1
+    edited_embed = owner.response.edit_message.call_args.kwargs["embed"]
+    assert "Count: 1" in edited_embed.description
+
+    await view.children[0].callback(_make_interaction(user_id=111))
+    await view.children[0].callback(_make_interaction(user_id=111))
+    assert view.state["clicks"] == 2
+
+    # Reset button sets clicks back to 0.
+    await view.children[1].callback(_make_interaction(user_id=111))
+    assert view.state["clicks"] == 0
+    view.stop()
+
+
+@pytest.mark.asyncio
+async def test_quiz_scoring_no_double_score_and_navigation():
+    spec = {
+        "state": {"score": 0},
+        "pages": [
+            {
+                "id": "q1",
+                "title": "Q1",
+                "description": "Score: {score}",
+                "components": [
+                    {
+                        "label": "Right",
+                        "style": "success",
+                        "action": "quiz",
+                        "correct": True,
+                        "feedback": "Nice!",
+                        "next_page": "done",
+                    },
+                    {
+                        "label": "Wrong",
+                        "style": "danger",
+                        "action": "quiz",
+                        "correct": False,
+                        "feedback": "Nope.",
+                    },
+                ],
+            },
+            {
+                "id": "done",
+                "title": "Finished",
+                "description": "Final: {score}/1",
+            },
+        ],
+    }
+
+    embed, view = build_generative_ui(spec, owner_id="42")
+    assert embed.footer.text == "Page 1/2"
+    # Mismatched success/danger quiz button styles are flattened so answers aren't telegraphed.
+    assert all(c.style == discord.ButtonStyle.secondary for c in view.children)
+
+    right_btn = next(c for c in view.children if c.label == "Right")
+    ix = _make_interaction(user_id=42)
+    await right_btn.callback(ix)
+    assert view.state["score"] == 1
+    assert view.current_page["id"] == "done"
+    ix.response.edit_message.assert_awaited_once()
+    ix.followup.send.assert_awaited_once()
+    assert "✅ Nice!" in ix.followup.send.call_args.args[0]
+
+    # Going back to q1 and answering again does not double-score.
+    view.current_page_idx = 0
+    view.rebuild_components()
+    right_btn_again = next(c for c in view.children if c.label == "Right")
+    ix2 = _make_interaction(user_id=42)
+    await right_btn_again.callback(ix2)
+    assert view.state["score"] == 1
+    view.stop()
+
+
+@pytest.mark.asyncio
+async def test_poll_votes_are_public_and_switchable():
+    spec = {
+        "embed": {"title": "Poll", "description": "Choose one"},
+        "components": [
+            {"label": "A", "action": "vote", "option": "Alpha"},
+            {"label": "B", "action": "vote", "option": "Beta"},
+        ],
+    }
+
+    embed, view = build_generative_ui(spec, owner_id="1")
+    assert view.public is True
+    assert any(f.name == "Votes (0)" for f in embed.fields)
+
+    # Different user can vote and switch votes.
+    await view.children[0].callback(_make_interaction(user_id=2))
+    assert len(view.votes["Alpha"]) == 1
+    assert len(view.votes["Beta"]) == 0
+
+    await view.children[1].callback(_make_interaction(user_id=2))
+    assert len(view.votes["Alpha"]) == 0
+    assert len(view.votes["Beta"]) == 1
+
+    # Clicking same option toggles vote off.
+    await view.children[1].callback(_make_interaction(user_id=2))
+    assert len(view.votes["Beta"]) == 0
+    view.stop()
+
+
+@pytest.mark.asyncio
+async def test_select_menu_and_url_safety():
+    spec = {
+        "pages": [
+            {"id": "home", "title": "Home", "description": "Start"},
+            {"id": "about", "title": "About", "description": "Info"},
+        ],
+        "components": [
+            {"label": "Bad Link", "action": "link", "url": "javascript:alert(1)"},
+            {"label": "Good Link", "action": "link", "url": "https://example.com"},
+            {
+                "type": "select",
+                "placeholder": "Jump to...",
+                "options": [
+                    {"label": "About", "value": "about", "goto": "about"},
+                ],
+            },
+        ],
+    }
+
+    _, view = build_generative_ui(spec, owner_id="7")
+    # Bad link dropped; good link + select kept in distinct rows.
+    assert len(view.children) == 2
+    assert isinstance(view.children[0], discord.ui.Button)
+    assert view.children[0].url == "https://example.com"
+    assert isinstance(view.children[1], discord.ui.Select)
+    assert view.children[0].row != view.children[1].row
+
+    select = view.children[1]
+    select._values = ["about"]
+    ix = _make_interaction(user_id=7)
+    await select.callback(ix)
+    assert view.current_page["id"] == "about"
+    view.stop()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_render_ui_queues_payload_and_validates():
+    context = {
+        "user_id": "123",
+        "bot": SimpleNamespace(check_safeguard=AsyncMock(return_value={"verdict": "safe"})),
+    }
+    payload = {
+        "embed": {"title": "Hi", "description": "Hello"},
+        "components": [{"label": "Ping", "action": "reply", "text": "Pong!"}],
+    }
+    out, view = await dispatch_tool_call("render_ui", json.dumps(payload), context)
+    assert "Interactive UI queued" in out
+    assert isinstance(view, gen_ui.GenerativeUIView)
+    assert "ui_payload" in context
+    assert context["ui_payload"]["embed"].title == "Hi"
+    view.stop()
+
+    bad_out, bad_obj = await dispatch_tool_call("render_ui", "{}", context)
+    assert bad_out.startswith("Error: Invalid render_ui spec")
+    assert bad_obj is None

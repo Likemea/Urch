@@ -343,6 +343,7 @@ AVAILABLE_TOOLS = [
     ("mcp_utilities", "🧰 MCP Utilities", "Calculators, research, packages, news, network"),
     ("mcp_media", "📊 MCP Media", "Charts, Mermaid diagrams, tables, FFmpeg"),
     ("cloud_sandbox", "☁️ Cloud Sandbox", "Guarded Pollinations Linux sandbox (30s)"),
+    ("render_ui", "🧩 Interactive UI", "Embeds with buttons, dropdowns, polls & quizzes"),
 ]
 
 MODELS_PER_PAGE = 20

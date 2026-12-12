@@ -47,6 +47,7 @@ _TOOL_META: dict[str, tuple[str, str]] = {
     "mcp_utilities": ("🧰", "MCP Utility"),
     "mcp_media": ("📊", "MCP Media"),
     "cloud_sandbox": ("☁️", "Cloud Sandbox"),
+    "render_ui": ("🧩", "Interactive UI"),
     "load_skill": ("📖", "Skill"),
 }
 
@@ -680,6 +681,7 @@ async def run_agent_loop(
         "tool_counts": tool_counts,
         "stopped": stopped_by_user,
         "files": context.get("files", []),
+        "ui_payload": context.get("ui_payload"),
         "model_used": model_used,
         "elapsed": elapsed,
     }

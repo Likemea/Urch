@@ -218,7 +218,8 @@ async def decide_route(
             "Select the best model key for this Discord user query. Prefer lightweight/low-cost "
             "models for casual chat, [Tools] models for web search/URLs/MCP utilities "
             "(Wikipedia/arXiv/packages/CVEs/DNS/news/math)/charts & Mermaid diagrams/FFmpeg/"
-            "Python or Linux cloud sandbox/media/forum posts, [Vision] models when an image is "
+            "Python or Linux cloud sandbox/media/interactive Discord UIs (buttons, polls, quizzes, "
+            "flashcards, minigames)/forum posts, [Vision] models when an image is "
             "attached, and stronger models for complex coding or analysis.",
             criteria,
         ),
@@ -226,11 +227,13 @@ async def decide_route(
             "Does answering this query require invoking external tools (web search, reading a URL, "
             "MCP utilities like Wikipedia/arXiv/npm/PyPI/CVEs/DNS/news/currency/timezones, "
             "rendering charts/Mermaid diagrams/PNG tables/FFmpeg, running Python or a Linux cloud "
-            "sandbox, generating an image or speech audio, or creating a forum post)?",
+            "sandbox, generating an image or speech audio, building an interactive Discord UI "
+            "(`render_ui`: buttons/dropdowns/polls/quizzes/flashcards/embeds), or creating a forum post)?",
             {
                 "true": (
                     "Needs live web/news/package/DNS/research lookup, diagram/chart/table/FFmpeg "
-                    "rendering, Python or bash/cloud sandbox execution, media generation, or forum post."
+                    "rendering, Python or bash/cloud sandbox execution, media generation, "
+                    "interactive Discord UI (`render_ui`, buttons, embeds, polls, quizzes, flashcards), or forum post."
                 ),
                 "false": "Can be answered directly from general knowledge or conversation context.",
             },

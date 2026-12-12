@@ -291,6 +291,59 @@ AGENT_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "render_ui",
+            "description": (
+                "Attach an interactive Discord Embed + View (buttons, dropdowns, multi-page decks, "
+                "live state, quizzes, flashcards, polls, or mini-games) to your reply. "
+                "Load the 'generative-ui' skill first for full action specs and recipes."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "embed": {
+                        "type": "object",
+                        "description": (
+                            "Single-screen embed spec: {title?, description?, color?, footer?, "
+                            "thumbnail?, image?, fields?: [{name, value, inline?}]}. Supports {state_key} placeholders."
+                        ),
+                    },
+                    "pages": {
+                        "type": "array",
+                        "description": (
+                            "Multi-screen list (up to 10 pages) for quizzes, flashcards, guides, or CYOA. "
+                            "Each page has {id?, title?, description?, color?, footer?, fields?, components?}."
+                        ),
+                        "items": {"type": "object"},
+                    },
+                    "components": {
+                        "type": "array",
+                        "description": (
+                            "Buttons (type='button', default) or dropdowns (type='select') shown on the view "
+                            "(shared across all pages if `pages` is used). Actions: goto, reply, increment, "
+                            "set_state, toggle, vote, quiz, link."
+                        ),
+                        "items": {"type": "object"},
+                    },
+                    "state": {
+                        "type": "object",
+                        "description": "Optional initial key/value state (primitives) interpolated via {key} in embed/labels.",
+                    },
+                    "public": {
+                        "type": "boolean",
+                        "description": "Allow anyone in the channel to interact (default false; auto-true for vote polls).",
+                    },
+                    "timeout": {
+                        "type": "integer",
+                        "description": "Seconds until controls expire (30 to 600, default 300).",
+                    },
+                    "summary": _SUMMARY_PROPERTY,
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "load_skill",
             "description": (
                 "Load detailed instructions, schemas, and examples for a built-in Urch skill "
