@@ -320,7 +320,7 @@ AGENT_TOOLS = [
                         "description": (
                             "Buttons (type='button', default) or dropdowns (type='select') shown on the view "
                             "(shared across all pages if `pages` is used). Actions: goto, reply, increment, "
-                            "set_state, toggle, vote, quiz, link."
+                            "set_state, toggle, vote, quiz, link, ask_urch."
                         ),
                         "items": {"type": "object"},
                     },

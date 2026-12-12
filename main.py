@@ -54,6 +54,7 @@ from systems.ai.providers import (
     refresh_catalog,
 )
 from systems.ai.agent import run_agent_loop
+from systems.ai.functions.generative_ui import register_ui_callback_handler
 from systems.ai.functions.tools_schema import AGENT_TOOLS
 from systems.ai.prompts import (
     attach_turn_context,
@@ -1083,11 +1084,16 @@ async def on_message(message):
                                     ui_view.message = sent_msgs[0]
                                 sent_ids = [m.id for m in sent_msgs]
 
+                        assistant_history = raw
+                        if ui_view is not None:
+                            ui_summary = ui_view.summarize_for_history()
+                            assistant_history = f"{raw}\n{ui_summary}" if raw else ui_summary
+
                         await append_message_for_context(
                             user_id_str,
                             is_dm,
                             "assistant",
-                            raw,
+                            assistant_history,
                             guild_id,
                             channel_id=channel_id,
                             message_ids=sent_ids,
@@ -1119,6 +1125,163 @@ async def on_message(message):
             except Exception as e:
                 print("Unhandled exception in on_message:", e)
                 await message.channel.send(f"⚠️ Unexpected error occurred: {e}")
+
+
+async def handle_generative_ui_callback(
+    *,
+    interaction: discord.Interaction,
+    view,
+    prompt: str,
+    in_place: bool = True,
+):
+    """Feed an `ask_urch` UI interaction back into the same channel/DM conversation context."""
+    channel = interaction.channel
+    if channel is None:
+        return
+
+    user = interaction.user
+    user_id_str = str(user.id)
+    is_dm = isinstance(channel, discord.DMChannel)
+    guild = interaction.guild
+    guild_id = str(guild.id) if guild else None
+    channel_id = str(channel.id) if not is_dm else None
+    source_msg = getattr(view, "message", None) or interaction.message
+
+    user_entry = prompt if is_dm else format_speaker_message(user.display_name, prompt)
+
+    with ai_request_context(
+        user_id=user_id_str,
+        guild_id=guild_id,
+        channel_id=channel_id,
+    ):
+        context_msgs = await get_messages_for_context(
+            user_id_str, is_dm, guild_id, channel_id=channel_id
+        )
+        messages_copy = list(context_msgs)
+        messages_copy.append({"role": "user", "content": user_entry})
+
+        await append_message_for_context(
+            user_id_str,
+            is_dm,
+            "user",
+            user_entry,
+            guild_id,
+            channel_id=channel_id,
+            message_ids=[source_msg.id] if source_msg else None,
+            author_id=user_id_str,
+        )
+
+        async with channel.typing():
+            response = await generate_response(
+                prompt=prompt,
+                conversation_history=messages_copy,
+                user_id=user_id_str,
+                user=user,
+                channel=channel,
+                guild=guild,
+                status_message=None,
+                stream=False,
+            )
+
+        if not response or "raw_response" not in response:
+            err_msg = (
+                response.get("error")
+                if isinstance(response, dict) and response.get("error")
+                else "Sorry, something went wrong. Please try again."
+            )
+            await interaction.followup.send(err_msg, ephemeral=True, allowed_mentions=NO_MENTIONS)
+            return
+
+        raw = response["raw_response"]
+        trace_footer = response.get("trace_footer") or ""
+        rendered = (
+            f"{raw.rstrip()}\n\n{trace_footer}" if (raw and trace_footer) else (raw or trace_footer)
+        )
+        files_to_send = response.get("files", [])
+        ui_payload = response.get("ui_payload")
+        ui_embed = ui_payload.get("embed") if isinstance(ui_payload, dict) else None
+        ui_view = ui_payload.get("view") if isinstance(ui_payload, dict) else None
+
+        blocked = bool(response.get("blocked"))
+        if not blocked:
+            recent_context = messages_copy[-5:-1] if len(messages_copy) > 1 else []
+            safeguard_result = await evaluate_safeguard(
+                check_safeguard, recent_context, prompt, raw, fail_closed=False
+            )
+            blocked = is_unsafe_verdict(safeguard_result)
+
+        if blocked:
+            if ui_view is not None:
+                ui_view.stop()
+            await interaction.followup.send(
+                "Sorry, something went wrong. Please try again.",
+                ephemeral=True,
+                allowed_mentions=NO_MENTIONS,
+            )
+            return
+
+        sent_ids: list[int] = []
+        if in_place and ui_embed is not None and not files_to_send and source_msg is not None:
+            view.stop()
+            chunks = split_message(rendered)
+            first_chunk = chunks[0] if chunks else ""
+            try:
+                await source_msg.edit(
+                    content=first_chunk,
+                    embed=ui_embed,
+                    view=ui_view,
+                    allowed_mentions=NO_MENTIONS,
+                )
+                if ui_view is not None:
+                    ui_view.message = source_msg
+                sent_ids = [source_msg.id]
+                for chunk in chunks[1:]:
+                    extra_msg = await channel.send(content=chunk, allowed_mentions=NO_MENTIONS)
+                    sent_ids.append(extra_msg.id)
+            except Exception:
+                sent_msgs = await send_long_message(
+                    channel,
+                    content=rendered,
+                    reference=source_msg,
+                    mention_author=False,
+                    embed=ui_embed,
+                    view=ui_view,
+                )
+                if ui_view is not None and sent_msgs:
+                    ui_view.message = sent_msgs[0]
+                sent_ids = [m.id for m in sent_msgs]
+        else:
+            sent_msgs = await send_long_message(
+                channel,
+                content=rendered,
+                reference=source_msg,
+                mention_author=False,
+                files=files_to_send or None,
+                embed=ui_embed,
+                view=ui_view,
+            )
+            if ui_view is not None and sent_msgs:
+                ui_view.message = sent_msgs[0]
+            sent_ids = [m.id for m in sent_msgs]
+
+        assistant_history = raw
+        if ui_view is not None:
+            ui_summary = ui_view.summarize_for_history()
+            assistant_history = f"{raw}\n{ui_summary}" if raw else ui_summary
+
+        await append_message_for_context(
+            user_id_str,
+            is_dm,
+            "assistant",
+            assistant_history,
+            guild_id,
+            channel_id=channel_id,
+            message_ids=sent_ids,
+            author_id=user_id_str,
+        )
+
+
+register_ui_callback_handler(handle_generative_ui_callback)
 
 
 @bot.event

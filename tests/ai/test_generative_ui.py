@@ -19,6 +19,7 @@ from systems.ai.skills import skill_registry
 def _make_interaction(user_id: int = 111):
     return SimpleNamespace(
         user=SimpleNamespace(id=user_id),
+        message=SimpleNamespace(id=555, edit=AsyncMock()),
         response=SimpleNamespace(
             send_message=AsyncMock(),
             edit_message=AsyncMock(),
@@ -236,3 +237,99 @@ async def test_dispatcher_render_ui_queues_payload_and_validates():
     bad_out, bad_obj = await dispatch_tool_call("render_ui", "{}", context)
     assert bad_out.startswith("Error: Invalid render_ui spec")
     assert bad_obj is None
+
+
+@pytest.mark.asyncio
+async def test_ask_urch_owner_only_state_handoff_and_busy_lock():
+    import asyncio
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    captured = {}
+
+    async def fake_handler(*, interaction, view, prompt, in_place):
+        captured["prompt"] = prompt
+        captured["in_place"] = in_place
+        started.set()
+        await release.wait()
+
+    spec = {
+        "embed": {"title": "Dungeon", "description": "HP: {hp}"},
+        "state": {"hp": 8, "gold": 5},
+        "public": True,
+        "components": [
+            {
+                "label": "Open Door",
+                "style": "primary",
+                "action": "ask_urch",
+                "prompt": "I open the door with {hp} HP",
+            }
+        ],
+    }
+
+    _, view = build_generative_ui(spec, owner_id="111", callback_handler=fake_handler)
+    assert "Dungeon" in view.summarize_for_history()
+    assert '"hp": 8' in view.summarize_for_history()
+
+    # Non-owner is blocked even though public=True.
+    stranger = _make_interaction(user_id=999)
+    await view.children[0].callback(stranger)
+    stranger.response.send_message.assert_awaited_once_with("This isn't your menu.", ephemeral=True)
+    assert not captured
+
+    # Owner triggers callback; a second click while in-flight is rejected.
+    owner_ix1 = _make_interaction(user_id=111)
+    task = asyncio.create_task(view.children[0].callback(owner_ix1))
+    await started.wait()
+
+    owner_ix2 = _make_interaction(user_id=111)
+    await view.children[0].callback(owner_ix2)
+    owner_ix2.response.send_message.assert_awaited_once_with(
+        "Already processing an action.", ephemeral=True
+    )
+
+    release.set()
+    await task
+
+    assert captured["in_place"] is True
+    assert "I open the door with 8 HP" in captured["prompt"]
+    assert '[UI state: {"hp": 8, "gold": 5}]' in captured["prompt"]
+    assert view._busy is False
+    view.stop()
+
+
+@pytest.mark.asyncio
+async def test_ask_urch_from_select_option():
+    captured = {}
+
+    async def fake_handler(*, interaction, view, prompt, in_place):
+        captured["prompt"] = prompt
+        captured["in_place"] = in_place
+
+    spec = {
+        "embed": {"title": "Tutor", "description": "Pick topic"},
+        "components": [
+            {
+                "type": "select",
+                "placeholder": "Topic...",
+                "options": [
+                    {
+                        "label": "Harder Question",
+                        "value": "harder",
+                        "prompt": "Give me a harder question",
+                        "include_state": False,
+                        "in_place": False,
+                    }
+                ],
+            }
+        ],
+    }
+
+    _, view = build_generative_ui(spec, owner_id="42", callback_handler=fake_handler)
+    select = view.children[0]
+    select._values = ["harder"]
+    await select.callback(_make_interaction(user_id=42))
+
+    assert captured["prompt"] == "Give me a harder question"
+    assert captured["in_place"] is False
+    view.stop()

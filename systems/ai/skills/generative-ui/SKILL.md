@@ -24,7 +24,8 @@ Use `render_ui` whenever the user asks for clickable buttons, dropdowns, interac
 - `vote`: live channel poll button (`option`, optional `allow_multiple: false`). Sets `public: true` automatically and renders a live vote bar.
 - `quiz`: trivia answer button (`correct: true|false`, `feedback`, optional `points: 1`, `next_page`). Tracks `{score}` and `{answered}` once per page. Use uniform `secondary` style for all choices (the engine also shuffles quiz buttons automatically).
 - `link`: external URL button (`url`: `https://...`).
-- `select` (`type: "select"`): dropdown with `placeholder` and `options: [{label, value, description?, action?, goto?, reply?, set_state?, increment?, correct?, feedback?}]`.
+- `ask_urch`: send a follow-up prompt + current UI state back into Urch's conversation context (`prompt`, optional `include_state: true`, optional `in_place: true`). Owner-only. If Urch calls `render_ui` on the next turn, the message swaps in-place seamlessly.
+- `select` (`type: "select"`): dropdown with `placeholder` and `options: [{label, value, description?, action?, goto?, reply?, set_state?, increment?, correct?, feedback?, prompt?, include_state?, in_place?}]`.
 
 ## Recipes
 
@@ -73,6 +74,18 @@ Use `render_ui` whenever the user asks for clickable buttons, dropdowns, interac
   "components": [
     {"label": "Minecraft", "style": "primary", "action": "vote", "option": "Minecraft"},
     {"label": "Terraria", "style": "success", "action": "vote", "option": "Terraria"}
+  ]
+}
+```
+
+### 4. AI-Driven Adventure / Adaptive Step (`ask_urch`)
+```json
+{
+  "embed": {"title": "The Iron Door", "description": "HP: **{hp}** • Gold: **{gold}**\nA rusty door hums ahead.", "color": "purple"},
+  "state": {"hp": 10, "gold": 3},
+  "components": [
+    {"label": "Open the door", "style": "primary", "action": "ask_urch", "prompt": "I open the rusty door. Narrate what happens and render the next scene with updated HP/gold."},
+    {"label": "Drink potion (+3 HP)", "style": "success", "action": "increment", "key": "hp", "delta": 3, "max": 10}
   ]
 }
 ```

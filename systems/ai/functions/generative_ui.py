@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import json
 import random
 import re
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
 from urllib.parse import urlparse
@@ -59,11 +61,20 @@ BUTTON_STYLES: dict[str, discord.ButtonStyle] = {
 }
 
 VALID_ACTIONS = frozenset(
-    {"goto", "reply", "set_state", "increment", "toggle", "vote", "quiz", "link"}
+    {"goto", "reply", "set_state", "increment", "toggle", "vote", "quiz", "link", "ask_urch"}
 )
 
 # Bounded active view registry prevents unbounded RAM growth on e2-micro.
 _ACTIVE_VIEWS: OrderedDict[int, GenerativeUIView] = OrderedDict()
+
+UICallbackHandler = Callable[..., Awaitable[None]]
+_UI_CALLBACK_HANDLER: UICallbackHandler | None = None
+
+
+def register_ui_callback_handler(handler: UICallbackHandler | None) -> None:
+    """Register the async callback invoked when an `ask_urch` control is triggered."""
+    global _UI_CALLBACK_HANDLER
+    _UI_CALLBACK_HANDLER = handler
 
 
 def _truncate(text: Any, limit: int) -> str:
@@ -180,6 +191,9 @@ def _normalize_component(raw: Any, idx: int) -> dict[str, Any] | None:
                 "feedback",
                 "points",
                 "next_page",
+                "prompt",
+                "include_state",
+                "in_place",
             ):
                 if k in opt:
                     entry[k] = opt[k]
@@ -199,6 +213,8 @@ def _normalize_component(raw: Any, idx: int) -> dict[str, Any] | None:
     if not action:
         if raw.get("url"):
             action = "link"
+        elif raw.get("prompt") is not None:
+            action = "ask_urch"
         elif raw.get("target") is not None or raw.get("goto") is not None:
             action = "goto"
         elif raw.get("correct") is not None:
@@ -261,6 +277,9 @@ def _normalize_component(raw: Any, idx: int) -> dict[str, Any] | None:
         "feedback",
         "points",
         "next_page",
+        "prompt",
+        "include_state",
+        "in_place",
     ):
         if k in raw:
             comp[k] = raw[k]
@@ -492,7 +511,13 @@ class _GenSelect(discord.ui.Select):
 class GenerativeUIView(discord.ui.View):
     """Stateful declarative View backing an LLM-generated Discord embed and controls."""
 
-    def __init__(self, spec: dict[str, Any], *, owner_id: str | None = None):
+    def __init__(
+        self,
+        spec: dict[str, Any],
+        *,
+        owner_id: str | None = None,
+        callback_handler: UICallbackHandler | None = None,
+    ):
         self.spec = normalize_ui_spec(spec)
         super().__init__(timeout=self.spec["timeout"])
         self.owner_id = str(owner_id) if owner_id is not None else None
@@ -504,11 +529,34 @@ class GenerativeUIView(discord.ui.View):
         self.votes: dict[str, set[str]] = {}
         self.answered_pages: set[str] = set()
         self.message: discord.Message | None = None
+        self._busy: bool = False
+        self._callback_handler = callback_handler
 
         self._init_vote_buckets()
         self._normalize_quiz_pages()
         self.rebuild_components()
         _register_view(self)
+
+    def summarize_for_history(self) -> str:
+        """Compact summary of the current screen and state for conversation history."""
+        page = self.current_page
+        ctx = self._template_context()
+        title = _truncate(_render_template(page["title"], ctx), 80) if page["title"] else "UI"
+        parts = [f"title={title!r}"]
+        if self.state:
+            state_str = _truncate(json.dumps(self.state, ensure_ascii=False), 200)
+            parts.append(f"state={state_str}")
+        if self.votes:
+            tally = {opt: len(voters) for opt, voters in self.votes.items()}
+            parts.append(f"votes={_truncate(json.dumps(tally, ensure_ascii=False), 120)}")
+        return f"[Interactive UI: {', '.join(parts)}]"
+
+    def _set_controls_disabled(self, disabled: bool) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button) and child.style == discord.ButtonStyle.link:
+                continue
+            if hasattr(child, "disabled"):
+                child.disabled = disabled
 
     def _init_vote_buckets(self) -> None:
         for comp in self._all_components():
@@ -667,7 +715,9 @@ class GenerativeUIView(discord.ui.View):
     async def handle_action(self, interaction: discord.Interaction, cfg: dict[str, Any]) -> None:
         action = str(cfg.get("action") or "").strip().lower()
         if not action:
-            if cfg.get("goto") is not None or cfg.get("target") is not None:
+            if cfg.get("prompt") is not None:
+                action = "ask_urch"
+            elif cfg.get("goto") is not None or cfg.get("target") is not None:
                 action = "goto"
             elif cfg.get("correct") is not None:
                 action = "quiz"
@@ -679,6 +729,10 @@ class GenerativeUIView(discord.ui.View):
                 action = "toggle"
             else:
                 action = "reply"
+
+        if action == "ask_urch":
+            await self._handle_ask_urch(interaction, cfg)
+            return
 
         if not await self._check_access(interaction, is_vote=(action == "vote")):
             return
@@ -813,22 +867,72 @@ class GenerativeUIView(discord.ui.View):
         else:
             await interaction.response.defer()
 
+    async def _handle_ask_urch(self, interaction: discord.Interaction, cfg: dict[str, Any]) -> None:
+        # AI callbacks are strictly owner-only even on public views to prevent quota abuse.
+        if self.owner_id is not None and str(interaction.user.id) != self.owner_id:
+            await interaction.response.send_message("This isn't your menu.", ephemeral=True)
+            return
+
+        if self._busy:
+            await interaction.response.send_message("Already processing an action.", ephemeral=True)
+            return
+
+        handler = self._callback_handler or _UI_CALLBACK_HANDLER
+        if handler is None:
+            await interaction.response.send_message(
+                "UI callbacks aren't available right now.", ephemeral=True
+            )
+            return
+
+        raw_prompt = cfg.get("prompt") or cfg.get("label") or "Continue"
+        prompt_text = _truncate(self.render_text(raw_prompt), 1200)
+        if bool(cfg.get("include_state", True)):
+            snapshot: dict[str, Any] = dict(self.state)
+            if self.votes:
+                snapshot["votes"] = {opt: len(voters) for opt, voters in self.votes.items()}
+            if snapshot:
+                state_json = _truncate(json.dumps(snapshot, ensure_ascii=False), 400)
+                prompt_text = f"{prompt_text}\n[UI state: {state_json}]"
+
+        self._busy = True
+        self._set_controls_disabled(True)
+        try:
+            await interaction.response.edit_message(view=self)
+        except Exception:
+            with suppress(Exception):
+                await interaction.response.defer()
+
+        try:
+            await handler(
+                interaction=interaction,
+                view=self,
+                prompt=prompt_text,
+                in_place=bool(cfg.get("in_place", True)),
+            )
+        finally:
+            self._busy = False
+            if not self.is_finished():
+                self.rebuild_components()
+                target_msg = self.message or interaction.message
+                if target_msg is not None:
+                    with suppress(Exception):
+                        await target_msg.edit(view=self)
+
     async def on_timeout(self) -> None:
         _unregister_view(self)
-        for child in self.children:
-            if isinstance(child, discord.ui.Button) and child.style == discord.ButtonStyle.link:
-                continue
-            if hasattr(child, "disabled"):
-                child.disabled = True
+        self._set_controls_disabled(True)
         if self.message is not None:
             with suppress(Exception):
                 await self.message.edit(view=self)
 
 
 def build_generative_ui(
-    spec: dict[str, Any], *, owner_id: str | None = None
+    spec: dict[str, Any],
+    *,
+    owner_id: str | None = None,
+    callback_handler: UICallbackHandler | None = None,
 ) -> tuple[discord.Embed, GenerativeUIView]:
     """Validate spec and construct the initial (Embed, GenerativeUIView) pair."""
-    view = GenerativeUIView(spec, owner_id=owner_id)
+    view = GenerativeUIView(spec, owner_id=owner_id, callback_handler=callback_handler)
     embed = view.build_embed()
     return embed, view
