@@ -29,11 +29,20 @@ MAX_LIVE_STATUS_LINES = 5
 LENGTH_TRUNCATION_NOTICE = "\n\n*(Response cut off — token limit reached)*"
 
 # Reading untrusted external content taints the turn and blocks public forum posting.
-TAINT_SOURCE_TOOLS = frozenset({"web_search", "fetch_webpage", "mcp_utilities"})
+TAINT_SOURCE_TOOLS = frozenset({"web_search", "fetch_webpage", "mcp_utilities", "read_channel"})
 TAINT_BLOCKED_TOOLS = frozenset({"forum_post"})
-READ_ONLY_TOOLS = frozenset({"web_search", "fetch_webpage", "mcp_utilities", "load_skill"})
+READ_ONLY_TOOLS = frozenset(
+    {"web_search", "fetch_webpage", "mcp_utilities", "load_skill", "read_channel"}
+)
 UNTRUSTED_OUTPUT_TOOLS = frozenset(
-    {"web_search", "fetch_webpage", "mcp_utilities", "execute_code", "cloud_sandbox"}
+    {
+        "web_search",
+        "fetch_webpage",
+        "mcp_utilities",
+        "execute_code",
+        "cloud_sandbox",
+        "read_channel",
+    }
 )
 
 _TOOL_META: dict[str, tuple[str, str]] = {
@@ -48,6 +57,7 @@ _TOOL_META: dict[str, tuple[str, str]] = {
     "mcp_media": ("📊", "MCP Media"),
     "cloud_sandbox": ("☁️", "Cloud Sandbox"),
     "render_ui": ("🧩", "Interactive UI"),
+    "read_channel": ("📜", "Channel History"),
     "load_skill": ("📖", "Skill"),
 }
 
@@ -171,6 +181,17 @@ def _summarize_tool_call(fn_name: str, fn_args) -> str:
         if server == "ffmpeg":
             return f"{icon} Processing media"
         return f"{icon} Rendering media"
+
+    if fn_name == "read_channel":
+        if args.get("pins"):
+            return f"{icon} Reading pinned messages"
+        q = _clean_summary_text(str(args.get("query") or ""), max_len=36)
+        if q:
+            return f'{icon} Searching channel for "{q}"'
+        author = _clean_summary_text(str(args.get("author") or ""), max_len=28)
+        if author:
+            return f"{icon} Reading messages from {author}"
+        return f"{icon} Reading channel history"
 
     if fn_name == "load_skill":
         sname = _clean_summary_text(str(args.get("name") or ""), max_len=28)
@@ -315,6 +336,7 @@ async def run_agent_loop(
     user_params: dict,
     status_message: discord.Message | None = None,
     bot: discord.Client | None = None,
+    channel: object | None = None,
 ) -> dict:
     """Run the multi-step tool loop up to MAX_STEPS / MAX_LOOP_SECONDS until a final reply."""
     start_time = time.perf_counter()
@@ -362,6 +384,8 @@ async def run_agent_loop(
         "files": [],
         "bot": bot,
         "user_id": user_params.get("user_id"),
+        "channel": channel,
+        "status_message_id": getattr(status_message, "id", None),
         "tainted": False,
         "turn_id": turn_id,
     }

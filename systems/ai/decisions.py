@@ -219,8 +219,9 @@ async def decide_route(
             "models for casual chat, [Tools] models for web search/URLs/MCP utilities "
             "(Wikipedia/arXiv/packages/CVEs/DNS/news/math)/charts & Mermaid diagrams/FFmpeg/"
             "Python or Linux cloud sandbox/media/interactive Discord UIs (buttons, polls, quizzes, "
-            "flashcards, minigames)/forum posts, [Vision] models when an image is "
-            "attached, and stronger models for complex coding or analysis.",
+            "flashcards, minigames)/reading recent, searched, or pinned Discord channel messages/"
+            "forum posts, [Vision] models when an image is attached, and stronger models for "
+            "complex coding or analysis.",
             criteria,
         ),
         "needs_tools": noul_question(
@@ -228,12 +229,15 @@ async def decide_route(
             "MCP utilities like Wikipedia/arXiv/npm/PyPI/CVEs/DNS/news/currency/timezones, "
             "rendering charts/Mermaid diagrams/PNG tables/FFmpeg, running Python or a Linux cloud "
             "sandbox, generating an image or speech audio, building an interactive Discord UI "
-            "(`render_ui`: buttons/dropdowns/polls/quizzes/flashcards/embeds), or creating a forum post)?",
+            "(`render_ui`: buttons/dropdowns/polls/quizzes/flashcards/embeds), reading recent, "
+            "searched, or pinned messages in the current Discord channel (`read_channel`: catch-up, "
+            "summarizing chatter, checking pins, finding earlier messages), or creating a forum post)?",
             {
                 "true": (
                     "Needs live web/news/package/DNS/research lookup, diagram/chart/table/FFmpeg "
                     "rendering, Python or bash/cloud sandbox execution, media generation, "
-                    "interactive Discord UI (`render_ui`, buttons, embeds, polls, quizzes, flashcards), or forum post."
+                    "interactive Discord UI (`render_ui`, buttons, embeds, polls, quizzes, flashcards), "
+                    "reading channel history/pins (`read_channel`), or forum post."
                 ),
                 "false": "Can be answered directly from general knowledge or conversation context.",
             },

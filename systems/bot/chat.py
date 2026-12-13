@@ -466,7 +466,12 @@ async def _generate_response_inner(
         )
 
     result = await run_agent_loop(
-        chosen_key, messages, user_params_copy, status_message=status_message, bot=active_bot
+        chosen_key,
+        messages,
+        user_params_copy,
+        status_message=status_message,
+        bot=active_bot,
+        channel=channel,
     )
     if isinstance(result, dict):
         status = (

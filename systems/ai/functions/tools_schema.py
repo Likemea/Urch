@@ -344,6 +344,53 @@ AGENT_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "read_channel",
+            "description": (
+                "Read recent, searched, or pinned messages from the CURRENT Discord channel, thread, or DM. "
+                "Use when the user asks what they missed, refers to earlier chatter not in your direct conversation "
+                "history, wants to find a message/link/author in this channel, or asks about pinned messages. "
+                "Always scoped to the current channel only."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max messages to return (1 to 50, default 25).",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": (
+                            "Optional case-insensitive substring filter across message text, embed titles/descriptions, "
+                            "and attachment filenames (scans up to 150 recent messages)."
+                        ),
+                    },
+                    "author": {
+                        "type": "string",
+                        "description": (
+                            "Optional author filter: username, display name, or numeric Discord user ID "
+                            "(scans up to 150 recent messages)."
+                        ),
+                    },
+                    "pins": {
+                        "type": "boolean",
+                        "description": "Set true to read pinned messages in this channel instead of recent history.",
+                    },
+                    "before_id": {
+                        "type": "string",
+                        "description": (
+                            "Optional numeric Discord message ID cursor to page further back in history "
+                            "(use the oldest id from a previous read_channel result)."
+                        ),
+                    },
+                    "summary": _SUMMARY_PROPERTY,
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "load_skill",
             "description": (
                 "Load detailed instructions, schemas, and examples for a built-in Urch skill "

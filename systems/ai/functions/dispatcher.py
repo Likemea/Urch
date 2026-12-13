@@ -10,6 +10,7 @@ from typing import Any
 from systems.ai.catalog import DEFAULT_IMAGE_MODEL, catalog
 from systems.ai.cloud_sandbox import cloud_sandbox_manager
 from systems.ai.functions.audio_gen import generate_audio
+from systems.ai.functions.channel_reader import read_channel_history
 from systems.ai.functions.code_interpreter import run_sandboxed_python
 from systems.ai.functions.forum_post import create_forum_post
 from systems.ai.functions.generative_ui import build_generative_ui
@@ -341,6 +342,23 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 files=files_map if isinstance(files_map, dict) else None,
                 user_id=context.get("user_id"),
                 turn_id=context.get("turn_id"),
+            )
+            return output_text, None
+
+        elif tool_name == "read_channel":
+            channel = context.get("channel")
+            exclude_ids = []
+            status_msg_id = context.get("status_message_id")
+            if status_msg_id is not None:
+                exclude_ids.append(status_msg_id)
+            output_text = await read_channel_history(
+                channel,
+                limit=args.get("limit", 25),
+                query=args.get("query"),
+                author=args.get("author"),
+                pins=bool(args.get("pins", False)),
+                before_id=args.get("before_id"),
+                exclude_message_ids=exclude_ids or None,
             )
             return output_text, None
 

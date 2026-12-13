@@ -406,6 +406,7 @@ AVAILABLE_TOOLS = [
     ("mcp_media", "📊 MCP Media", "Charts, Mermaid diagrams, tables, FFmpeg"),
     ("cloud_sandbox", "☁️ Cloud Sandbox", "Guarded Pollinations Linux sandbox (30s)"),
     ("render_ui", "🧩 Interactive UI", "Embeds with buttons, dropdowns, polls & quizzes"),
+    ("read_channel", "📜 Channel History", "Read recent, searched, or pinned channel messages"),
 ]
 
 MODELS_PER_PAGE = 20
