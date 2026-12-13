@@ -19,6 +19,8 @@ MAX_COMPONENTS = 25
 MAX_FIELDS = 15
 MAX_SELECT_OPTIONS = 25
 MAX_STATE_KEYS = 20
+MAX_MODAL_INPUTS = 5
+MAX_MODAL_INPUT_LEN = 200
 MAX_ACTIVE_VIEWS = 64
 DEFAULT_TIMEOUT = 300
 MIN_TIMEOUT = 30
@@ -61,7 +63,18 @@ BUTTON_STYLES: dict[str, discord.ButtonStyle] = {
 }
 
 VALID_ACTIONS = frozenset(
-    {"goto", "reply", "set_state", "increment", "toggle", "vote", "quiz", "link", "ask_urch"}
+    {
+        "goto",
+        "reply",
+        "set_state",
+        "increment",
+        "toggle",
+        "vote",
+        "quiz",
+        "link",
+        "modal",
+        "ask_urch",
+    }
 )
 
 # Bounded active view registry prevents unbounded RAM growth on e2-micro.
@@ -136,6 +149,66 @@ def _normalize_primitive(val: Any) -> str | int | float | bool:
     return _truncate(val, 200)
 
 
+def _normalize_modal_inputs(raw_inputs: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_inputs, list):
+        return []
+    inputs: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for idx, item in enumerate(raw_inputs[:MAX_MODAL_INPUTS]):
+        if not isinstance(item, dict):
+            continue
+        raw_key = str(item.get("key") or item.get("id") or f"input_{idx + 1}").strip()
+        key = re.sub(r"[^a-zA-Z0-9_]+", "_", raw_key).strip("_") or f"input_{idx + 1}"
+        if key in seen_keys:
+            key = f"{key}_{idx + 1}"
+        seen_keys.add(key)
+
+        label = _truncate(item.get("label") or key.replace("_", " ").title(), 45)
+        if not label:
+            label = f"Input {idx + 1}"
+
+        style_raw = str(item.get("style") or "short").strip().lower()
+        style = "paragraph" if style_raw in ("paragraph", "long", "multiline") else "short"
+
+        try:
+            max_len = int(item.get("max_length", MAX_MODAL_INPUT_LEN))
+        except (TypeError, ValueError):
+            max_len = MAX_MODAL_INPUT_LEN
+        max_len = max(1, min(MAX_MODAL_INPUT_LEN, max_len))
+
+        inputs.append(
+            {
+                "key": key,
+                "label": label,
+                "placeholder": _truncate(item["placeholder"], 100)
+                if item.get("placeholder")
+                else None,
+                "default": _truncate(item["default"], MAX_MODAL_INPUT_LEN)
+                if item.get("default") is not None
+                else None,
+                "style": style,
+                "required": bool(item.get("required", True)),
+                "max_length": max_len,
+            }
+        )
+    return inputs
+
+
+def _extract_modal_config(
+    raw: dict[str, Any], default_title: str
+) -> tuple[str, list[dict[str, Any]]] | None:
+    nested = raw.get("modal") if isinstance(raw.get("modal"), dict) else None
+    source = nested or raw
+    inputs = _normalize_modal_inputs(source.get("inputs") or source.get("fields"))
+    if not inputs:
+        return None
+    title = _truncate(
+        source.get("modal_title") or source.get("title") or raw.get("modal_title") or default_title,
+        45,
+    )
+    return (title or "Input", inputs)
+
+
 def _normalize_component(raw: Any, idx: int) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -197,6 +270,11 @@ def _normalize_component(raw: Any, idx: int) -> dict[str, Any] | None:
             ):
                 if k in opt:
                     entry[k] = opt[k]
+            modal_cfg = _extract_modal_config(opt, label)
+            if modal_cfg:
+                entry["modal_title"], entry["inputs"] = modal_cfg
+                if not entry.get("action"):
+                    entry["action"] = "modal"
             options.append(entry)
         if not options:
             return None
@@ -213,6 +291,8 @@ def _normalize_component(raw: Any, idx: int) -> dict[str, Any] | None:
     if not action:
         if raw.get("url"):
             action = "link"
+        elif raw.get("inputs") is not None or isinstance(raw.get("modal"), dict):
+            action = "modal"
         elif raw.get("prompt") is not None:
             action = "ask_urch"
         elif raw.get("target") is not None or raw.get("goto") is not None:
@@ -241,6 +321,10 @@ def _normalize_component(raw: Any, idx: int) -> dict[str, Any] | None:
     emoji = _truncate(raw["emoji"], 32) if raw.get("emoji") else None
     if not label and not emoji:
         label = f"Button {idx + 1}"
+
+    modal_cfg = _extract_modal_config(raw, label) if action == "modal" else None
+    if action == "modal" and not modal_cfg:
+        return None
 
     style_key = "link" if action == "link" else str(raw.get("style") or "secondary").strip().lower()
     if style_key == "link" and action != "link":
@@ -285,6 +369,8 @@ def _normalize_component(raw: Any, idx: int) -> dict[str, Any] | None:
             comp[k] = raw[k]
     if action == "vote" and not comp.get("option"):
         comp["option"] = label
+    if modal_cfg:
+        comp["modal_title"], comp["inputs"] = modal_cfg
     return comp
 
 
@@ -508,6 +594,43 @@ class _GenSelect(discord.ui.Select):
         await self.ui_view.handle_action(interaction, opt)
 
 
+class _GenModal(discord.ui.Modal):
+    """Ephemeral Discord form dialog that writes 1-5 text inputs into view state."""
+
+    def __init__(self, ui_view: GenerativeUIView, cfg: dict[str, Any]):
+        title = _truncate(ui_view.render_text(cfg.get("modal_title") or "Input"), 45) or "Input"
+        super().__init__(title=title, timeout=min(ui_view.timeout or DEFAULT_TIMEOUT, 300))
+        self.ui_view = ui_view
+        self.cfg = cfg
+        self.field_inputs: list[tuple[str, discord.ui.TextInput]] = []
+
+        for field in cfg.get("inputs", [])[:MAX_MODAL_INPUTS]:
+            style = (
+                discord.TextStyle.paragraph
+                if field.get("style") == "paragraph"
+                else discord.TextStyle.short
+            )
+            kwargs: dict[str, Any] = {
+                "label": _truncate(ui_view.render_text(field["label"]), 45) or field["key"],
+                "style": style,
+                "required": bool(field.get("required", True)),
+                "max_length": int(field.get("max_length", MAX_MODAL_INPUT_LEN)),
+            }
+            if field.get("placeholder"):
+                kwargs["placeholder"] = _truncate(ui_view.render_text(field["placeholder"]), 100)
+            if field.get("default") is not None:
+                kwargs["default"] = _truncate(
+                    ui_view.render_text(field["default"]), MAX_MODAL_INPUT_LEN
+                )
+            text_input = discord.ui.TextInput(**kwargs)
+            self.field_inputs.append((field["key"], text_input))
+            self.add_item(text_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        values = {key: ti.value for key, ti in self.field_inputs}
+        await self.ui_view._handle_modal_submit(interaction, self.cfg, values)
+
+
 class GenerativeUIView(discord.ui.View):
     """Stateful declarative View backing an LLM-generated Discord embed and controls."""
 
@@ -715,7 +838,9 @@ class GenerativeUIView(discord.ui.View):
     async def handle_action(self, interaction: discord.Interaction, cfg: dict[str, Any]) -> None:
         action = str(cfg.get("action") or "").strip().lower()
         if not action:
-            if cfg.get("prompt") is not None:
+            if cfg.get("inputs"):
+                action = "modal"
+            elif cfg.get("prompt") is not None:
                 action = "ask_urch"
             elif cfg.get("goto") is not None or cfg.get("target") is not None:
                 action = "goto"
@@ -729,6 +854,10 @@ class GenerativeUIView(discord.ui.View):
                 action = "toggle"
             else:
                 action = "reply"
+
+        if action == "modal":
+            await self._handle_modal(interaction, cfg)
+            return
 
         if action == "ask_urch":
             await self._handle_ask_urch(interaction, cfg)
@@ -867,7 +996,81 @@ class GenerativeUIView(discord.ui.View):
         else:
             await interaction.response.defer()
 
-    async def _handle_ask_urch(self, interaction: discord.Interaction, cfg: dict[str, Any]) -> None:
+    async def _handle_modal(self, interaction: discord.Interaction, cfg: dict[str, Any]) -> None:
+        if cfg.get("prompt") is not None:
+            if self.owner_id is not None and str(interaction.user.id) != self.owner_id:
+                await interaction.response.send_message("This isn't your menu.", ephemeral=True)
+                return
+            if self._busy:
+                await interaction.response.send_message(
+                    "Already processing an action.", ephemeral=True
+                )
+                return
+        elif not await self._check_access(interaction):
+            return
+
+        if not cfg.get("inputs"):
+            await interaction.response.defer()
+            return
+
+        modal = _GenModal(self, cfg)
+        await interaction.response.send_modal(modal)
+
+    async def _handle_modal_submit(
+        self,
+        interaction: discord.Interaction,
+        cfg: dict[str, Any],
+        values: dict[str, str],
+    ) -> None:
+        for raw_key, raw_val in values.items():
+            key = str(raw_key).strip()
+            if (
+                key
+                and re.fullmatch(r"[a-zA-Z0-9_]+", key)
+                and (key in self.state or len(self.state) < MAX_STATE_KEYS)
+            ):
+                self.state[key] = _normalize_primitive(raw_val)
+
+        target = cfg.get("goto") if cfg.get("goto") is not None else cfg.get("target")
+        if target is not None:
+            nxt_idx = self._resolve_target_page(target)
+            if nxt_idx is not None:
+                self.current_page_idx = nxt_idx
+
+        if cfg.get("prompt") is not None:
+            await self._handle_ask_urch(interaction, cfg, update_embed=True)
+            return
+
+        self.rebuild_components()
+        embed = self.build_embed()
+        try:
+            await interaction.response.edit_message(embed=embed, view=self)
+        except Exception:
+            with suppress(Exception):
+                await interaction.response.defer()
+            target_msg = self.message or interaction.message
+            if target_msg is not None:
+                with suppress(Exception):
+                    await target_msg.edit(embed=embed, view=self)
+
+        raw_reply = cfg.get("reply") if cfg.get("reply") is not None else cfg.get("text")
+        if raw_reply is not None:
+            reply_text = self.render_text(raw_reply)
+            reply_ephemeral = bool(cfg.get("ephemeral", True))
+            with suppress(Exception):
+                await interaction.followup.send(
+                    _truncate(reply_text, 1900),
+                    ephemeral=reply_ephemeral,
+                    allowed_mentions=_NO_MENTIONS,
+                )
+
+    async def _handle_ask_urch(
+        self,
+        interaction: discord.Interaction,
+        cfg: dict[str, Any],
+        *,
+        update_embed: bool = False,
+    ) -> None:
         # AI callbacks are strictly owner-only even on public views to prevent quota abuse.
         if self.owner_id is not None and str(interaction.user.id) != self.owner_id:
             await interaction.response.send_message("This isn't your menu.", ephemeral=True)
@@ -896,11 +1099,19 @@ class GenerativeUIView(discord.ui.View):
 
         self._busy = True
         self._set_controls_disabled(True)
+        edit_kwargs: dict[str, Any] = {"view": self}
+        if update_embed:
+            edit_kwargs["embed"] = self.build_embed()
         try:
-            await interaction.response.edit_message(view=self)
+            await interaction.response.edit_message(**edit_kwargs)
         except Exception:
             with suppress(Exception):
                 await interaction.response.defer()
+            if update_embed:
+                target_msg = self.message or interaction.message
+                if target_msg is not None:
+                    with suppress(Exception):
+                        await target_msg.edit(**edit_kwargs)
 
         try:
             await handler(

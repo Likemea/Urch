@@ -7,7 +7,8 @@ import pytest
 
 from systems.ai.agent import READ_ONLY_TOOLS, TAINT_SOURCE_TOOLS, UNTRUSTED_OUTPUT_TOOLS
 from systems.ai.functions.dispatcher import dispatch_tool_call
-from systems.ai.prompts import build_system_message
+from systems.ai.functions.tools_schema import AGENT_TOOLS
+from systems.ai.prompts import build_system_message, resolve_enabled_tool_names
 from systems.ai.skills import SkillRegistry, skill_registry
 
 
@@ -71,3 +72,14 @@ def test_skill_registry_skips_malformed_files(tmp_path):
     assert skill is not None
     assert skill.description == "Short trigger."
     assert "# Demo" in skill.body
+
+
+def test_resolve_enabled_tool_names_auto_enables_load_skill_for_skill_tools():
+    with_skill_tool = resolve_enabled_tool_names("render_ui,generate_media", AGENT_TOOLS)
+    assert set(with_skill_tool) == {"render_ui", "generate_media", "load_skill"}
+
+    without_skill_tool = resolve_enabled_tool_names("web_search,fetch_webpage", AGENT_TOOLS)
+    assert set(without_skill_tool) == {"web_search", "fetch_webpage"}
+
+    assert resolve_enabled_tool_names("False", AGENT_TOOLS) == []
+    assert "load_skill" in resolve_enabled_tool_names("Auto", AGENT_TOOLS)

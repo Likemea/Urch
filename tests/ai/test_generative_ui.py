@@ -23,6 +23,7 @@ def _make_interaction(user_id: int = 111):
         response=SimpleNamespace(
             send_message=AsyncMock(),
             edit_message=AsyncMock(),
+            send_modal=AsyncMock(),
             defer=AsyncMock(),
         ),
         followup=SimpleNamespace(send=AsyncMock()),
@@ -332,4 +333,129 @@ async def test_ask_urch_from_select_option():
 
     assert captured["prompt"] == "Give me a harder question"
     assert captured["in_place"] is False
+    view.stop()
+
+
+@pytest.mark.asyncio
+async def test_modal_updates_state_chains_goto_and_reply():
+    spec = {
+        "state": {"hero": "Anon", "bio": ""},
+        "pages": [
+            {
+                "id": "start",
+                "title": "Character Setup",
+                "description": "Hero: **{hero}**",
+                "components": [
+                    {
+                        "label": "Edit Profile",
+                        "style": "primary",
+                        "modal_title": "Hero Sheet",
+                        "inputs": [
+                            {"key": "hero", "label": "Name", "default": "{hero}", "max_length": 20},
+                            {"key": "bio", "label": "Bio", "style": "paragraph", "required": False},
+                            {"key": "c3", "label": "F3"},
+                            {"key": "c4", "label": "F4"},
+                            {"key": "c5", "label": "F5"},
+                            {"key": "c6_dropped", "label": "Dropped"},
+                        ],
+                        "goto": "done",
+                        "reply": "Saved {hero}!",
+                    },
+                    {"label": "Invalid Empty Modal", "action": "modal", "inputs": []},
+                ],
+            },
+            {
+                "id": "done",
+                "title": "Ready",
+                "description": "Welcome, **{hero}** — {bio}",
+            },
+        ],
+    }
+
+    _, view = build_generative_ui(spec, owner_id="42")
+    assert len(view.children) == 1  # Empty modal button dropped during normalization.
+
+    ix = _make_interaction(user_id=42)
+    await view.children[0].callback(ix)
+    ix.response.send_modal.assert_awaited_once()
+    modal = ix.response.send_modal.call_args.args[0]
+    assert isinstance(modal, gen_ui._GenModal)
+    assert modal.title == "Hero Sheet"
+    assert len(modal.field_inputs) == 5
+    assert modal.field_inputs[0][1].default == "Anon"
+    assert modal.field_inputs[1][1].style == discord.TextStyle.paragraph
+
+    modal.field_inputs[0][1]._value = "Lyra"
+    modal.field_inputs[1][1]._value = "Arcane scout"
+    submit_ix = _make_interaction(user_id=42)
+    await modal.on_submit(submit_ix)
+
+    assert view.state["hero"] == "Lyra"
+    assert view.state["bio"] == "Arcane scout"
+    assert view.current_page["id"] == "done"
+    submit_ix.response.edit_message.assert_awaited_once()
+    edited_embed = submit_ix.response.edit_message.call_args.kwargs["embed"]
+    assert "Welcome, **Lyra** — Arcane scout" in edited_embed.description
+    submit_ix.followup.send.assert_awaited_once()
+    assert submit_ix.followup.send.call_args.args[0] == "Saved Lyra!"
+    view.stop()
+
+
+@pytest.mark.asyncio
+async def test_modal_chaining_ask_urch_enforces_owner_and_hands_off_state():
+    captured = {}
+
+    async def fake_handler(*, interaction, view, prompt, in_place):
+        captured["prompt"] = prompt
+        captured["in_place"] = in_place
+
+    spec = {
+        "embed": {"title": "Wordle", "description": "Guess: {guess}"},
+        "state": {"guess": "—"},
+        "public": True,
+        "components": [
+            {
+                "type": "select",
+                "placeholder": "Action...",
+                "options": [
+                    {
+                        "label": "Type Guess",
+                        "value": "guess",
+                        "modal": {
+                            "title": "Your Guess",
+                            "inputs": [{"key": "guess", "label": "Word", "max_length": 5}],
+                        },
+                        "prompt": "Evaluate guess {guess}",
+                    }
+                ],
+            }
+        ],
+    }
+
+    _, view = build_generative_ui(spec, owner_id="111", callback_handler=fake_handler)
+    select = view.children[0]
+    select._values = ["guess"]
+
+    # Non-owner blocked before modal opens because modal chains ask_urch.
+    stranger = _make_interaction(user_id=999)
+    await select.callback(stranger)
+    stranger.response.send_message.assert_awaited_once_with("This isn't your menu.", ephemeral=True)
+    stranger.response.send_modal.assert_not_called()
+
+    # Owner opens and submits modal -> state updated and handed off to ask_urch.
+    owner_ix = _make_interaction(user_id=111)
+    await select.callback(owner_ix)
+    owner_ix.response.send_modal.assert_awaited_once()
+    modal = owner_ix.response.send_modal.call_args.args[0]
+    modal.field_inputs[0][1]._value = "CRANE"
+
+    submit_ix = _make_interaction(user_id=111)
+    await modal.on_submit(submit_ix)
+
+    assert view.state["guess"] == "CRANE"
+    assert "Evaluate guess CRANE" in captured["prompt"]
+    assert '"guess": "CRANE"' in captured["prompt"]
+    assert captured["in_place"] is True
+    submit_ix.response.edit_message.assert_awaited_once()
+    assert "Guess: CRANE" in submit_ix.response.edit_message.call_args.kwargs["embed"].description
     view.stop()

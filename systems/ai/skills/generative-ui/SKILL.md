@@ -24,6 +24,7 @@ Use `render_ui` whenever the user asks for clickable buttons, dropdowns, interac
 - `vote`: live channel poll button (`option`, optional `allow_multiple: false`). Sets `public: true` automatically and renders a live vote bar.
 - `quiz`: trivia answer button (`correct: true|false`, `feedback`, optional `points: 1`, `next_page`). Tracks `{score}` and `{answered}` once per page. Use uniform `secondary` style for all choices (the engine also shuffles quiz buttons automatically).
 - `link`: external URL button (`url`: `https://...`).
+- `modal`: open a Discord form (`modal_title`, `inputs: [{key, label, placeholder?, default?, style?: "short"|"paragraph", required?, max_length?}]`, 1–5 inputs). Submitted values save into `state[key]` and can optionally chain `goto`, `reply`, or `prompt` (owner-only `ask_urch` callback with the new state).
 - `ask_urch`: send a follow-up prompt + current UI state back into Urch's conversation context (`prompt`, optional `include_state: true`, optional `in_place: true`). Owner-only. If Urch calls `render_ui` on the next turn, the message swaps in-place seamlessly.
 - `select` (`type: "select"`): dropdown with `placeholder` and `options: [{label, value, description?, action?, goto?, reply?, set_state?, increment?, correct?, feedback?, prompt?, include_state?, in_place?}]`.
 
@@ -86,6 +87,24 @@ Use `render_ui` whenever the user asks for clickable buttons, dropdowns, interac
   "components": [
     {"label": "Open the door", "style": "primary", "action": "ask_urch", "prompt": "I open the rusty door. Narrate what happens and render the next scene with updated HP/gold."},
     {"label": "Drink potion (+3 HP)", "style": "success", "action": "increment", "key": "hp", "delta": 3, "max": 10}
+  ]
+}
+```
+
+### 5. Text Input Form (`modal` → state or `ask_urch`)
+```json
+{
+  "embed": {"title": "Word Guess", "description": "Last guess: **{guess}**", "color": "blue"},
+  "state": {"guess": "—"},
+  "components": [
+    {
+      "label": "Enter Guess",
+      "style": "primary",
+      "action": "modal",
+      "modal_title": "Submit Your Guess",
+      "inputs": [{"key": "guess", "label": "5-letter word", "placeholder": "CRANE", "max_length": 5}],
+      "prompt": "Check my guess '{guess}' against the secret word and render the updated board."
+    }
   ]
 }
 ```

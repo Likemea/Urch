@@ -98,6 +98,18 @@ def strip_speaker_prefix(content: str) -> str:
     return _SPEAKER_PREFIX_RE.sub("", content, count=1) if content else content
 
 
+SKILL_RELEVANT_TOOLS = frozenset(
+    {
+        "execute_code",
+        "cloud_sandbox",
+        "generate_media",
+        "mcp_media",
+        "mcp_utilities",
+        "render_ui",
+    }
+)
+
+
 def resolve_enabled_tool_names(tooling_setting: Any, all_tools: list[dict[str, Any]]) -> list[str]:
     """Resolve user tooling preference into the ordered list of enabled tool names."""
     all_names = [
@@ -111,11 +123,14 @@ def resolve_enabled_tool_names(tooling_setting: Any, all_tools: list[dict[str, A
         return all_names
     if isinstance(tooling_setting, list):
         wanted = set(tooling_setting)
-        return [name for name in all_names if name in wanted]
-    if isinstance(tooling_setting, str):
+    elif isinstance(tooling_setting, str):
         wanted = {x.strip() for x in tooling_setting.split(",") if x.strip()}
-        return [name for name in all_names if name in wanted]
-    return all_names
+    else:
+        return all_names
+
+    if wanted & SKILL_RELEVANT_TOOLS:
+        wanted.add("load_skill")
+    return [name for name in all_names if name in wanted]
 
 
 def _build_tool_policy(enabled_tools: set[str]) -> str:

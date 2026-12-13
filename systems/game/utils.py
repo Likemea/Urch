@@ -48,8 +48,8 @@ def resolve_item_key(key: str) -> Tuple[str, str]:
 
 LUCK_GROWTH_PER_ROLL = 0.01
 CHECKLIST_BONUS = 0.03
-DM_HISTORY_LIMIT = 16
-SERVER_HISTORY_LIMIT = 16
+DM_HISTORY_LIMIT = 24
+SERVER_HISTORY_LIMIT = 24
 
 DEFAULT_AI_PARAMS = {
     "max_completion_tokens": 16384,

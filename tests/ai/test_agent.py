@@ -137,7 +137,7 @@ async def test_agent_tool_filtering():
 
     assert captured_payload is not None
     tool_names = [t["function"]["name"] for t in captured_payload.get("tools", [])]
-    assert set(tool_names) == {"web_search", "execute_code"}
+    assert set(tool_names) == {"web_search", "execute_code", "load_skill"}
     assert captured_payload.get("reasoning_effort") == "none"
 
 
