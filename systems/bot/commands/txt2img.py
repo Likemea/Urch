@@ -5,11 +5,16 @@ from discord.ext import commands
 
 from systems.ai.catalog import DEFAULT_IMAGE_MODEL, catalog, is_model_healthy
 from systems.ai.devlog import ai_request_context, log_request_start
-from systems.ai.functions.image_gen import VALID_NANO_BANANA_ASPECT_RATIOS, generate_image
+from systems.ai.functions.image_gen import (
+    VALID_NANO_BANANA_ASPECT_RATIOS,
+    aspect_ratio_to_dims,
+    generate_image,
+)
 from systems.ai.providers import IMAGE_MODELS
 from systems.ai.quota import compute_quota, format_exhausted_notice
 from systems.ai.usage import usage_tracker
 from systems.bot.safeguard import check_safeguard
+from systems.game.utils import get_user_ai_params
 
 
 async def _image_model_autocomplete(
@@ -58,9 +63,9 @@ class Txt2ImgCommand(commands.Cog):
         self,
         interaction: discord.Interaction,
         prompt: str,
-        model: str = DEFAULT_IMAGE_MODEL,
-        width: app_commands.Range[int, 128, 1024] = 512,
-        height: app_commands.Range[int, 128, 1024] = 512,
+        model: str | None = None,
+        width: app_commands.Range[int, 128, 1024] | None = None,
+        height: app_commands.Range[int, 128, 1024] | None = None,
         seed: int = -1,
         enhance: bool = False,
         aspect_ratio: app_commands.Choice[str] | None = None,
@@ -110,7 +115,18 @@ class Txt2ImgCommand(commands.Cog):
                 print(f"[txt2img] Safeguard check error: {e}")
 
             try:
-                resolved = catalog.resolve_image_entry(model)
+                user_params = await get_user_ai_params(user_id)
+                saved_model = user_params.get("image_model", "Auto")
+                chosen_model = (
+                    model
+                    if model
+                    else (
+                        saved_model
+                        if saved_model and saved_model != "Auto"
+                        else DEFAULT_IMAGE_MODEL
+                    )
+                )
+                resolved = catalog.resolve_image_entry(chosen_model)
                 quota_notice: str | None = None
                 if resolved.get("access_tier") not in ("free", "external"):
                     user_allowed, q_status = await compute_quota.can_use_metered(user_id)
@@ -126,12 +142,24 @@ class Txt2ImgCommand(commands.Cog):
                         resolved = catalog.resolve_image_entry(DEFAULT_IMAGE_MODEL)
                         quota_notice = f"Monthly Vertex cap reached • using {resolved['disp']}"
 
-                ratio_val = aspect_ratio.value if aspect_ratio else None
+                saved_ratio = user_params.get("image_aspect_ratio", "Auto")
+                ratio_val = (
+                    aspect_ratio.value
+                    if aspect_ratio
+                    else (saved_ratio if saved_ratio and saved_ratio != "Auto" else None)
+                )
+                if width is None and height is None:
+                    mapped = aspect_ratio_to_dims(ratio_val)
+                    eff_width, eff_height = mapped if mapped else (512, 512)
+                else:
+                    eff_width = width if width is not None else 512
+                    eff_height = height if height is not None else 512
+
                 file = await generate_image(
                     prompt=prompt,
                     model=resolved["id"],
-                    width=width,
-                    height=height,
+                    width=eff_width,
+                    height=eff_height,
                     seed=seed,
                     enhance=enhance,
                     aspect_ratio=ratio_val,
@@ -147,7 +175,7 @@ class Txt2ImgCommand(commands.Cog):
                     if resolved.get("provider") == "vertex":
                         footer_parts = [ratio_val or "1:1"]
                     else:
-                        footer_parts = [f"{width}x{height}", f"seed: {seed}"]
+                        footer_parts = [f"{eff_width}x{eff_height}", f"seed: {seed}"]
                         if enhance:
                             footer_parts.append("enhanced")
 

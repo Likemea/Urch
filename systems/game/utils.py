@@ -60,6 +60,11 @@ DEFAULT_AI_PARAMS = {
     "tooling": "Auto",
     "user_persona": "",
     "ai_persona": "",
+    "image_model": "Auto",
+    "image_aspect_ratio": "Auto",
+    "tts_model": "Auto",
+    "tts_voice": "Auto",
+    "stt_model": "Auto",
 }
 
 # --- User Data Functions ---
@@ -687,7 +692,7 @@ async def get_user_ai_params(user_id: str) -> Dict[str, any]:
     params = await db.get_user_params(user_id)
 
     for k, v in DEFAULT_AI_PARAMS.items():
-        if k not in params:
+        if k not in params or params[k] is None:
             params[k] = v
 
     return params

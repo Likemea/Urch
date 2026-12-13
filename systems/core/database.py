@@ -59,6 +59,11 @@ VALID_PARAM_COLUMNS = {
     "ai_persona",
     "active_persona",
     "last_summary_time",
+    "image_model",
+    "image_aspect_ratio",
+    "tts_model",
+    "tts_voice",
+    "stt_model",
 }
 
 
@@ -154,10 +159,30 @@ class Database:
                 user_persona TEXT DEFAULT '',
                 ai_persona TEXT DEFAULT '',
                 active_persona TEXT DEFAULT 'Default',
-                last_summary_time TEXT
+                last_summary_time TEXT,
+                image_model TEXT DEFAULT 'Auto',
+                image_aspect_ratio TEXT DEFAULT 'Auto',
+                tts_model TEXT DEFAULT 'Auto',
+                tts_voice TEXT DEFAULT 'Auto',
+                stt_model TEXT DEFAULT 'Auto'
             )
         """):
             pass
+
+        async with self.conn.execute("PRAGMA table_info(user_params)") as cursor:
+            existing_param_cols = {row[1] for row in await cursor.fetchall()}
+        for col_name in (
+            "image_model",
+            "image_aspect_ratio",
+            "tts_model",
+            "tts_voice",
+            "stt_model",
+        ):
+            if col_name not in existing_param_cols:
+                async with self.conn.execute(
+                    f"ALTER TABLE user_params ADD COLUMN {col_name} TEXT DEFAULT 'Auto'"
+                ):
+                    pass
 
         # User personas table
         async with self.conn.execute("""
@@ -1080,6 +1105,11 @@ class Database:
             "ai_persona": "",
             "active_persona": "Default",
             "last_summary_time": None,
+            "image_model": "Auto",
+            "image_aspect_ratio": "Auto",
+            "tts_model": "Auto",
+            "tts_voice": "Auto",
+            "stt_model": "Auto",
         }
 
     async def set_user_params(self, user_id: str, params: Dict[str, Any]):
@@ -1091,8 +1121,9 @@ class Database:
                 INSERT OR REPLACE INTO user_params 
                 (user_id, max_completion_tokens, temperature, top_p, model, reasoning, tooling,
                  user_persona,
-                 ai_persona, active_persona, last_summary_time)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ai_persona, active_persona, last_summary_time,
+                 image_model, image_aspect_ratio, tts_model, tts_voice, stt_model)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     user_id,
@@ -1106,6 +1137,11 @@ class Database:
                     params.get("ai_persona", ""),
                     params.get("active_persona", "Default"),
                     params.get("last_summary_time"),
+                    params.get("image_model", "Auto"),
+                    params.get("image_aspect_ratio", "Auto"),
+                    params.get("tts_model", "Auto"),
+                    params.get("tts_voice", "Auto"),
+                    params.get("stt_model", "Auto"),
                 ),
             ):
                 await self._commit_if_not_in_tx()

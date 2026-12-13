@@ -13,13 +13,24 @@ from systems.ai.functions.audio_gen import generate_audio
 from systems.ai.functions.code_interpreter import run_sandboxed_python
 from systems.ai.functions.forum_post import create_forum_post
 from systems.ai.functions.generative_ui import build_generative_ui
-from systems.ai.functions.image_gen import generate_image
+from systems.ai.functions.image_gen import aspect_ratio_to_dims, generate_image
 from systems.ai.functions.web_fetch import fetch_webpage
 from systems.ai.functions.web_search import web_search
 from systems.ai.mcp_client import MCP_SERVERS, mcp_client
 from systems.ai.quota import compute_quota, format_exhausted_notice
 from systems.ai.skills import skill_registry
 from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
+from systems.game.utils import get_user_ai_params
+
+
+async def _load_user_media_prefs(context: dict) -> dict:
+    uid = context.get("user_id")
+    if not uid:
+        return {}
+    try:
+        return await get_user_ai_params(str(uid))
+    except Exception:
+        return {}
 
 
 async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict) -> tuple[str, Any]:
@@ -102,9 +113,16 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                         None,
                     )
 
-                voice = args.get("voice", "nova")
+                user_prefs = await _load_user_media_prefs(context)
+                saved_voice = user_prefs.get("tts_voice", "Auto")
+                saved_tts = user_prefs.get("tts_model", "Auto")
+                voice = args.get("voice") or (
+                    saved_voice if saved_voice and saved_voice != "Auto" else "nova"
+                )
                 speed = args.get("speed", 1.0)
-                model = args.get("model", "openai/tts-1")
+                model = args.get("model") or (
+                    saved_tts if saved_tts and saved_tts != "Auto" else "openai/tts-1"
+                )
 
                 discord_file = await generate_audio(
                     input_text=input_text,
@@ -144,12 +162,21 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                         None,
                     )
 
+                user_prefs = await _load_user_media_prefs(context)
+                saved_img_model = user_prefs.get("image_model", "Auto")
+                saved_ratio = user_prefs.get("image_aspect_ratio", "Auto")
+
                 source_image = args.get("image_url") or args.get("image")
                 raw_model = args.get("model")
                 if raw_model:
                     model = raw_model
                 elif source_image:
-                    model = "nano-banana-2.1"
+                    if saved_img_model and "nano-banana" in str(saved_img_model):
+                        model = saved_img_model
+                    else:
+                        model = "nano-banana-2.1"
+                elif saved_img_model and saved_img_model != "Auto":
+                    model = saved_img_model
                 else:
                     model = DEFAULT_IMAGE_MODEL
 
@@ -161,16 +188,26 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                     )
                     if not allowed_q:
                         model = DEFAULT_IMAGE_MODEL
+                        img_entry = catalog.resolve_image_entry(model)
                         quota_fallback_note = f" ({format_exhausted_notice(q_status, fallback_label='used free model')})"
 
-                discord_file = await generate_image(
-                    prompt=prompt,
-                    model=model,
-                    image=source_image,
-                    aspect_ratio=args.get("aspect_ratio"),
-                    user_id=context.get("user_id"),
-                    feature="agent_image",
+                ratio = args.get("aspect_ratio") or (
+                    saved_ratio if saved_ratio and saved_ratio != "Auto" else None
                 )
+                gen_kwargs: dict[str, Any] = {
+                    "prompt": prompt,
+                    "model": model,
+                    "image": source_image,
+                    "aspect_ratio": ratio,
+                    "user_id": context.get("user_id"),
+                    "feature": "agent_image",
+                }
+                if ratio and img_entry.get("provider") != "vertex":
+                    mapped_dims = aspect_ratio_to_dims(ratio)
+                    if mapped_dims:
+                        gen_kwargs["width"], gen_kwargs["height"] = mapped_dims
+
+                discord_file = await generate_image(**gen_kwargs)
                 if discord_file:
                     context.setdefault("files", []).append(discord_file)
                     output_text = (

@@ -7,6 +7,7 @@ from systems.ai.catalog import catalog, is_model_healthy
 from systems.ai.devlog import ai_request_context, log_request_start
 from systems.ai.functions.audio_gen import DEFAULT_MODEL, DEFAULT_VOICE, generate_audio
 from systems.bot.safeguard import check_safeguard
+from systems.game.utils import get_user_ai_params
 
 VOICES = [
     ("Nova (Female, warm & natural)", "nova"),
@@ -55,9 +56,9 @@ class TTSCommand(commands.Cog):
         self,
         interaction: discord.Interaction,
         text: str,
-        voice: str = DEFAULT_VOICE,
+        voice: str | None = None,
         speed: app_commands.Range[float, 0.25, 4.0] = 1.0,
-        model: str = DEFAULT_MODEL,
+        model: str | None = None,
     ):
         user_id = str(interaction.user.id)
         rl = getattr(self.bot, "rate_limiter", None)
@@ -111,10 +112,23 @@ class TTSCommand(commands.Cog):
                 print(f"[tts] Safeguard check error: {e}")
 
             try:
-                resolved = catalog.resolve_tts_entry(model)
+                user_params = await get_user_ai_params(user_id)
+                saved_voice = user_params.get("tts_voice", "Auto")
+                eff_voice = (
+                    voice
+                    if voice
+                    else (saved_voice if saved_voice and saved_voice != "Auto" else DEFAULT_VOICE)
+                )
+                saved_model = user_params.get("tts_model", "Auto")
+                eff_model = (
+                    model
+                    if model
+                    else (saved_model if saved_model and saved_model != "Auto" else DEFAULT_MODEL)
+                )
+                resolved = catalog.resolve_tts_entry(eff_model)
                 file = await generate_audio(
                     input_text=clean_text,
-                    voice=voice,
+                    voice=eff_voice,
                     speed=speed,
                     model=resolved["id"],
                     user_id=user_id,
@@ -128,7 +142,7 @@ class TTSCommand(commands.Cog):
                         description=f"**Text:** {preview}",
                         color=discord.Color.teal(),
                     )
-                    embed.add_field(name="Voice", value=voice, inline=True)
+                    embed.add_field(name="Voice", value=eff_voice, inline=True)
                     embed.add_field(name="Speed", value=f"{speed}x", inline=True)
                     embed.add_field(name="Model", value=resolved["disp"], inline=True)
 

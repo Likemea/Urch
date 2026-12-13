@@ -10,9 +10,11 @@ from discord.ext import commands
 from systems.core import config
 from systems.ai.devlog import ai_request_context, log_request_start
 from systems.ai.providers import get_session
+from systems.game.utils import get_user_ai_params
 
 GROQ_API_KEY = config.GROQ_API_KEY
 GROQ_AUDIO_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+POLLINATIONS_AUDIO_URL = "https://gen.pollinations.ai/v1/audio/transcriptions"
 SUPPORTED_EXTENSIONS = (".mp3", ".mp4", ".m4a", ".wav", ".webm", ".flac", ".ogg")
 MAX_FILE_SIZE = 25 * 1024 * 1024
 STREAM_CHUNK_SIZE = 64 * 1024
@@ -71,9 +73,22 @@ async def _download_bounded_to_tempfile(
 
 
 async def transcribe_audio_from_bytes(
-    audio_source: Union[bytes, bytearray, io.IOBase, str, os.PathLike], filename: str
+    audio_source: Union[bytes, bytearray, io.IOBase, str, os.PathLike],
+    filename: str,
+    *,
+    model: str | None = None,
 ) -> str:
-    headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+    use_pollinations = bool(model and model != "Auto" and model != "whisper-large-v3-turbo")
+    if use_pollinations:
+        api_key = getattr(config, "POLLINATIONS_API_KEY", "") or ""
+        url = POLLINATIONS_AUDIO_URL
+        target_model = str(model)
+    else:
+        api_key = GROQ_API_KEY
+        url = GROQ_AUDIO_URL
+        target_model = "whisper-large-v3-turbo"
+
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     content_type = _get_audio_content_type(filename)
 
     opened_file = None
@@ -92,12 +107,12 @@ async def transcribe_audio_from_bytes(
             file_payload = audio_source
 
         data = aiohttp.FormData()
-        data.add_field("model", "whisper-large-v3-turbo")
+        data.add_field("model", target_model)
         data.add_field("file", file_payload, filename=filename, content_type=content_type)
 
         session = await get_session()
         async with session.post(
-            GROQ_AUDIO_URL, headers=headers, data=data, timeout=aiohttp.ClientTimeout(total=120)
+            url, headers=headers, data=data, timeout=aiohttp.ClientTimeout(total=120)
         ) as response:
             if response.status == 200:
                 result = await response.json()
@@ -140,7 +155,21 @@ async def process_transcription(interaction: Interaction, attachment: discord.At
                 )
                 return
 
-        text = await transcribe_audio_from_bytes(tmp_path, filename)
+        saved_stt = None
+        uid = getattr(getattr(interaction, "user", None), "id", None)
+        if uid is not None:
+            try:
+                user_params = await get_user_ai_params(str(uid))
+                raw_stt = user_params.get("stt_model", "Auto")
+                if raw_stt and raw_stt != "Auto":
+                    saved_stt = raw_stt
+            except Exception:
+                saved_stt = None
+
+        if saved_stt:
+            text = await transcribe_audio_from_bytes(tmp_path, filename, model=saved_stt)
+        else:
+            text = await transcribe_audio_from_bytes(tmp_path, filename)
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:

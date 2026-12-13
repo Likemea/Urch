@@ -32,6 +32,25 @@ VALID_NANO_BANANA_ASPECT_RATIOS = (
     "21:9",
 )
 
+ASPECT_RATIO_TO_DIMS: dict[str, tuple[int, int]] = {
+    "1:1": (1024, 1024),
+    "16:9": (1024, 576),
+    "9:16": (576, 1024),
+    "4:3": (1024, 768),
+    "3:4": (768, 1024),
+    "4:5": (768, 960),
+    "5:4": (960, 768),
+    "3:2": (1024, 688),
+    "2:3": (688, 1024),
+    "21:9": (1024, 448),
+}
+
+
+def aspect_ratio_to_dims(ratio: str | None) -> tuple[int, int] | None:
+    if not ratio or ratio == "Auto":
+        return None
+    return ASPECT_RATIO_TO_DIMS.get(str(ratio).strip())
+
 
 async def _read_bounded(response: aiohttp.ClientResponse, max_bytes: int) -> bytes | None:
     if getattr(response, "content_length", None) and response.content_length > max_bytes:
