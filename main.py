@@ -987,8 +987,13 @@ async def on_message(message):
                         blocked = bool(response.get("blocked"))
                         if not blocked:
                             recent_context = messages_copy[-5:-1] if len(messages_copy) > 1 else []
+                            eval_out = (
+                                f"{raw}\n{ui_view.summarize_for_history()}"
+                                if ui_view is not None
+                                else raw
+                            )
                             safeguard_result = await evaluate_safeguard(
-                                check_safeguard, recent_context, prompt, raw, fail_closed=False
+                                check_safeguard, recent_context, prompt, eval_out, fail_closed=False
                             )
                             blocked = is_unsafe_verdict(safeguard_result)
 
@@ -1205,8 +1210,9 @@ async def handle_generative_ui_callback(
         blocked = bool(response.get("blocked"))
         if not blocked:
             recent_context = messages_copy[-5:-1] if len(messages_copy) > 1 else []
+            eval_out = f"{raw}\n{ui_view.summarize_for_history()}" if ui_view is not None else raw
             safeguard_result = await evaluate_safeguard(
-                check_safeguard, recent_context, prompt, raw, fail_closed=False
+                check_safeguard, recent_context, prompt, eval_out, fail_closed=False
             )
             blocked = is_unsafe_verdict(safeguard_result)
 

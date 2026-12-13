@@ -308,22 +308,6 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
             return output_text, None
 
         elif tool_name == "render_ui":
-            bot = context.get("bot")
-            safeguard_func = (
-                getattr(bot, "check_safeguard", check_safeguard) if bot else check_safeguard
-            )
-            preview = json.dumps(args, ensure_ascii=False)[:1800]
-            sg = await evaluate_safeguard(
-                safeguard_func, [], f"render_ui: {preview}", "", fail_closed=False
-            )
-            if is_unsafe_verdict(sg):
-                reason = sg.get("reasoning", "UI content flagged as unsafe.")
-                policy = sg.get("violated_policy", "Unspecified policy.")
-                return (
-                    f"Error: Interactive UI blocked by safeguard policy ({policy}): {reason}",
-                    None,
-                )
-
             try:
                 embed, view = build_generative_ui(args, owner_id=context.get("user_id"))
             except ValueError as ve:

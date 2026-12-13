@@ -23,6 +23,9 @@ _UNSAFE_VERDICTS = frozenset({"unsafe_input", "unsafe_output", "unsafe_both"})
 _QWEN_SAFETY_RE = re.compile(r"Safety\s*:\s*(Safe|Unsafe|Controversial)\b", re.IGNORECASE)
 _QWEN_CATEGORIES_RE = re.compile(r"Categories\s*:\s*([^\r\n]+)", re.IGNORECASE)
 _QWEN_REFUSAL_RE = re.compile(r"Refusal\s*:\s*(Yes|No)\b", re.IGNORECASE)
+_QWEN_TIMEOUT_SECONDS = 5
+_QWEN_COOLDOWN_SECONDS = 120.0
+_qwen_cooldown_until: float = 0.0
 
 
 def is_unsafe_verdict(result: dict[str, Any] | None) -> bool:
@@ -229,31 +232,38 @@ async def check_safeguard(
     phase = "output" if has_model_output else "input"
 
     # Stage 1: FREE Pollinations qwen/qwen3guard-gen-8b (native moderation format)
-    qwen_payload = _build_qwen3guard_payload(conversation_context, user_input, model_output)
-    t0 = time.perf_counter()
-    try:
-        resp = await call_model_direct(
-            "pollinations",
-            "qwen/qwen3guard-gen-8b",
-            qwen_payload,
-            caps=None,
-            timeout=12,
-            feature="safeguard",
-        )
-        content = resp["choices"][0]["message"]["content"]
-        parsed = _parse_qwen3guard_output(content, has_model_output=has_model_output)
-        log_safeguard(
-            phase=phase,
-            stage="qwen3guard",
-            verdict=str(parsed.get("verdict", "safe")),
-            policy=str(parsed.get("violated_policy", "None")),
-            latency_ms=(time.perf_counter() - t0) * 1000.0,
-            reasoning=parsed.get("reasoning"),
-        )
-        return parsed
-    except Exception as e1:
-        errors.append(f"qwen3guard:{e1}")
-        print(f"Primary safeguard error (Pollinations Qwen3Guard): {e1}. Trying Groq...")
+    global _qwen_cooldown_until
+    if time.monotonic() >= _qwen_cooldown_until:
+        qwen_payload = _build_qwen3guard_payload(conversation_context, user_input, model_output)
+        t0 = time.perf_counter()
+        try:
+            resp = await call_model_direct(
+                "pollinations",
+                "qwen/qwen3guard-gen-8b",
+                qwen_payload,
+                caps=None,
+                timeout=_QWEN_TIMEOUT_SECONDS,
+                retries=1,
+                feature="safeguard",
+            )
+            content = resp["choices"][0]["message"]["content"]
+            parsed = _parse_qwen3guard_output(content, has_model_output=has_model_output)
+            log_safeguard(
+                phase=phase,
+                stage="qwen3guard",
+                verdict=str(parsed.get("verdict", "safe")),
+                policy=str(parsed.get("violated_policy", "None")),
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                reasoning=parsed.get("reasoning"),
+            )
+            return parsed
+        except Exception as e1:
+            _qwen_cooldown_until = time.monotonic() + _QWEN_COOLDOWN_SECONDS
+            errors.append(f"qwen3guard:{e1}")
+            print(
+                f"Primary safeguard error (Pollinations Qwen3Guard): {e1 or type(e1).__name__}. "
+                f"Cooling down {int(_QWEN_COOLDOWN_SECONDS)}s, trying Groq..."
+            )
 
     # Stage 2: Groq openai/gpt-oss-safeguard-20b (JSON classifier fallback)
     t1 = time.perf_counter()
@@ -267,7 +277,8 @@ async def check_safeguard(
             "openai/gpt-oss-safeguard-20b",
             groq_payload,
             caps=_SAFEGUARD_CAPS,
-            timeout=12,
+            timeout=8,
+            retries=1,
             feature="safeguard",
         )
         content = resp["choices"][0]["message"]["content"]
