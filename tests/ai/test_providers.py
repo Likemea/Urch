@@ -108,8 +108,8 @@ async def test_vision_payload_sanitization_and_routing():
     assert isinstance(sanitized_vision["messages"][0]["content"], list)
 
     with (
-        patch("main.decide_route", AsyncMock(side_effect=RuntimeError("offline"))),
-        patch("main.call_model_direct", AsyncMock()) as mock_direct,
+        patch("systems.bot.chat.decide_route", AsyncMock(side_effect=RuntimeError("offline"))),
+        patch("systems.bot.chat.call_model_direct", AsyncMock()) as mock_direct,
     ):
         user_params = {"model": "nemotron-3.5-lightning"}
         mock_direct.return_value = {"choices": [{"message": {"content": "gemini-3.5-flash-lite"}}]}

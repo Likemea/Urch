@@ -785,13 +785,19 @@ async def update_message_in_history(
     user_id, is_dm, guild_id, message_id, new_content, new_message_ids=None, channel_id=None
 ):
     return await db.update_message_in_history(
-        user_id, is_dm, guild_id, message_id, new_content, new_message_ids, channel_id=channel_id
+        user_id,
+        is_dm,
+        guild_id,
+        message_id,
+        new_content,
+        new_message_ids,
+        channel_id=channel_id if not is_dm else None,
     )
 
 
 async def delete_message_from_history(user_id, is_dm, guild_id, message_id, channel_id=None):
     return await db.delete_message_from_history(
-        user_id, is_dm, guild_id, message_id, channel_id=channel_id
+        user_id, is_dm, guild_id, message_id, channel_id=channel_id if not is_dm else None
     )
 
 
@@ -799,25 +805,30 @@ async def check_reaction_permission(
     user_id, is_dm, guild_id, bot_msg_id, reactor_id, channel_id=None
 ):
     return await db.check_reaction_permission(
-        user_id, is_dm, guild_id, bot_msg_id, reactor_id, channel_id=channel_id
+        user_id,
+        is_dm,
+        guild_id,
+        bot_msg_id,
+        reactor_id,
+        channel_id=channel_id if not is_dm else None,
     )
 
 
 async def get_context_for_message(user_id, is_dm, guild_id, message_id, channel_id=None):
     return await db.get_context_for_message(
-        user_id, is_dm, guild_id, message_id, channel_id=channel_id
+        user_id, is_dm, guild_id, message_id, channel_id=channel_id if not is_dm else None
     )
 
 
 async def get_original_author_for_message(user_id, is_dm, guild_id, message_id, channel_id=None):
     return await db.get_original_author_for_message(
-        user_id, is_dm, guild_id, message_id, channel_id=channel_id
+        user_id, is_dm, guild_id, message_id, channel_id=channel_id if not is_dm else None
     )
 
 
 async def get_message_ids_for_reply(user_id, is_dm, guild_id, message_id, channel_id=None):
     return await db.get_message_ids_for_reply(
-        user_id, is_dm, guild_id, message_id, channel_id=channel_id
+        user_id, is_dm, guild_id, message_id, channel_id=channel_id if not is_dm else None
     )
 
 
