@@ -44,7 +44,7 @@ def test_budget_filter_rejects_community_paid_and_excluded_modalities():
 
 
 def test_budget_filter_text_image_and_audio_ceilings():
-    # Text: <= $5 / 1M tokens passes; $7.50 / 1M completion rejected
+    # Text: <= $7.50 / 1M tokens passes; superseded Sol variants and > $7.50 rejected
     assert is_model_within_budget(
         {
             "name": "openai/gpt-6-luna",
@@ -58,7 +58,7 @@ def test_budget_filter_text_image_and_audio_ceilings():
             },
         }
     )
-    assert not is_model_within_budget(
+    assert is_model_within_budget(
         {
             "name": "openai/gpt-6.2-sol",
             "category": "text",
@@ -68,6 +68,32 @@ def test_budget_filter_text_image_and_audio_ceilings():
                 "currency": "pollen",
                 "promptTextTokens": "0.0000015",
                 "completionTextTokens": "0.0000075",
+            },
+        }
+    )
+    assert not is_model_within_budget(
+        {
+            "name": "openai/gpt-6.1-sol",
+            "category": "text",
+            "community": False,
+            "paid_only": False,
+            "pricing": {
+                "currency": "pollen",
+                "promptTextTokens": "0.0000015",
+                "completionTextTokens": "0.0000075",
+            },
+        }
+    )
+    assert not is_model_within_budget(
+        {
+            "name": "moonshotai/kimi-k3.1-pro",
+            "category": "text",
+            "community": False,
+            "paid_only": False,
+            "pricing": {
+                "currency": "pollen",
+                "promptTextTokens": "0.000001725",
+                "completionTextTokens": "0.000008625",
             },
         }
     )

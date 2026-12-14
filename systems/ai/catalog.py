@@ -15,7 +15,7 @@ import aiohttp
 POLLINATIONS_MODELS_URL = "https://gen.pollinations.ai/models"
 
 # Budget ceilings (1 Pollen == $1 USD). Strictly FREE and QUEST (paid_only=False) official models.
-MAX_TEXT_COST_PER_M_TOKENS = 5.0
+MAX_TEXT_COST_PER_M_TOKENS = 7.5
 MAX_TEXT_TOKEN_RATE = MAX_TEXT_COST_PER_M_TOKENS / 1_000_000.0
 MAX_IMAGE_COST_USD = 0.0055
 NON_FLAT_IMAGE_TOKEN_ESTIMATE = 1024.0
@@ -23,6 +23,13 @@ MAX_AUDIO_STT_COST_PER_HOUR = 0.50
 MAX_AUDIO_TTS_COST_PER_1K_CHARS = 0.20
 
 EXCLUDED_CATEGORIES = frozenset({"video", "3d", "realtime"})
+# Superseded variants priced identically to a newer release we already expose.
+EXCLUDED_MODELS: frozenset[str] = frozenset(
+    {
+        "openai/gpt-6-sol",
+        "openai/gpt-6.1-sol",
+    }
+)
 DEFAULT_IMAGE_MODEL = "moss-image"
 DEFAULT_TTS_MODEL = "openai/tts-1"
 FALLBACK_MODEL_KEY = "nemotron-3.5-lightning"
@@ -56,6 +63,7 @@ PREFERRED_SHORT_KEYS: dict[str, str] = {
     "openai/gpt-5.6-luna": "gpt-5.6-luna",
     "openai/gpt-6-luna": "gpt-6-luna",
     "openai/gpt-6.1-terra": "gpt-6.1-terra",
+    "openai/gpt-6.2-sol": "gpt-6.2-sol",
     "tencent/hy4-flash": "hy4-flash",
     "minimax/minimax-m3.1-flash": "minimax-m3.1-flash",
     "minimax/minimax-m3": "minimax-m3",
@@ -186,6 +194,42 @@ STATIC_EXTERNAL_TEXT_MODELS: dict[str, dict[str, Any]] = {
         "router_info": "High weight. Frontier reasoning, coding, vision, and agentic tool use.",
     },
     # ── Google Cloud Agent Platform (Vertex AI) ───────────────────────────────
+    "gemini-3.1-flash-lite": {
+        "id": "google/gemini-3.1-flash-lite",
+        "disp": "Gemini 3.1 Flash Lite (Vertex)",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "vision": True,
+        "reasoning_effort": True,
+        "tools": True,
+        "response_format": True,
+        "routable": False,
+        "pricing": {
+            "promptTextTokens": 0.25 / 1_000_000.0,
+            "promptCachedTokens": 0.025 / 1_000_000.0,
+            "completionTextTokens": 1.50 / 1_000_000.0,
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+        "router_info": "Agent Platform serverless model. Ultra-fast Gemini 3.1 Flash Lite with vision, reasoning, and tools.",
+    },
+    "gemini-3.5-flash-lite-vertex": {
+        "id": "google/gemini-3.5-flash-lite",
+        "disp": "Gemini 3.5 Flash Lite (Vertex)",
+        "provider": "vertex",
+        "access_tier": "vertex",
+        "vision": True,
+        "reasoning_effort": True,
+        "tools": True,
+        "response_format": True,
+        "routable": False,
+        "pricing": {
+            "promptTextTokens": 0.30 / 1_000_000.0,
+            "promptCachedTokens": 0.03 / 1_000_000.0,
+            "completionTextTokens": 2.50 / 1_000_000.0,
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
+        "router_info": "Agent Platform serverless model. Fast Gemini 3.5 Flash Lite with vision, reasoning, and tools.",
+    },
     "gemini-3-flash": {
         "id": "google/gemini-3-flash-preview",
         "disp": "Gemini 3 Flash",
@@ -936,7 +980,10 @@ def classify_access_tier(raw: dict[str, Any]) -> str:
 
 def is_model_within_budget(raw: dict[str, Any]) -> bool:
     """Enforce Urch's FREE+QUEST policy (official + allowlisted community) and cost ceilings."""
-    if raw.get("community", False) and raw.get("name") not in ALLOWED_COMMUNITY_MODELS:
+    name = raw.get("name")
+    if name in EXCLUDED_MODELS:
+        return False
+    if raw.get("community", False) and name not in ALLOWED_COMMUNITY_MODELS:
         return False
     if raw.get("paid_only", False):
         return False

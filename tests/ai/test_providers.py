@@ -240,6 +240,8 @@ def test_vertex_models_registered_and_non_routable():
     )
 
     for key, expected_id in (
+        ("gemini-3.1-flash-lite", "google/gemini-3.1-flash-lite"),
+        ("gemini-3.5-flash-lite-vertex", "google/gemini-3.5-flash-lite"),
         ("gemini-3-flash", "google/gemini-3-flash-preview"),
         ("gemini-3.1-pro", "google/gemini-3.1-pro-preview"),
     ):
