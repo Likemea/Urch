@@ -282,6 +282,15 @@ AGENT_TOOLS = [
                         "type": "object",
                         "description": "Optional map of file paths (under /home/user or /tmp) to UTF-8 text contents to write before running.",
                     },
+                    "output_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional list of up to 4 text/code/web file paths created in the sandbox "
+                            "(e.g. .py, .html, .js, .css, .svg, .csv, .json, .md, .txt; max 100 KB each) "
+                            "to attach to the Discord reply."
+                        ),
+                    },
                     "summary": _SUMMARY_PROPERTY,
                 },
                 "required": ["command"],
@@ -304,14 +313,15 @@ AGENT_TOOLS = [
                         "type": "object",
                         "description": (
                             "Single-screen embed spec: {title?, description?, color?, footer?, "
-                            "thumbnail?, image?, fields?: [{name, value, inline?}]}. Supports {state_key} placeholders."
+                            "thumbnail?, image?, fields?: [{name, value, inline?}]}. Supports {state_key} placeholders "
+                            "and attachment://<filename> for images/charts generated earlier in this turn."
                         ),
                     },
                     "pages": {
                         "type": "array",
                         "description": (
-                            "Multi-screen list (up to 10 pages) for quizzes, flashcards, guides, or CYOA. "
-                            "Each page has {id?, title?, description?, color?, footer?, fields?, components?}."
+                            "Multi-screen list (up to 10 pages) for quizzes, flashcards, guides, dashboards, or CYOA. "
+                            "Each page has {id?, title?, description?, color?, footer?, thumbnail?, image?, fields?, components?}."
                         ),
                         "items": {"type": "object"},
                     },

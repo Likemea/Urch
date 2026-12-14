@@ -29,6 +29,7 @@ MAX_TIMEOUT = 600
 _NO_MENTIONS = discord.AllowedMentions.none()
 _VAR_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 _HEX_COLOR_RE = re.compile(r"^(?:#|0x)?([0-9a-fA-F]{6})$")
+_ATTACHMENT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 NAMED_COLORS: dict[str, int] = {
     "blurple": 0x5865F2,
@@ -122,6 +123,30 @@ def _safe_http_url(raw: Any) -> str | None:
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
     return url
+
+
+def _safe_image_url(raw: Any, allowed_attachments: set[str] | None = None) -> str | None:
+    """Allow safe http(s) URLs or attachment://<filename> matching files queued in this turn."""
+    http_url = _safe_http_url(raw)
+    if http_url:
+        return http_url
+    if not isinstance(raw, str):
+        return None
+    url = raw.strip()
+    if not url.lower().startswith("attachment://"):
+        return None
+    fname = url[len("attachment://") :].strip()
+    if not fname or ".." in fname or not _ATTACHMENT_NAME_RE.fullmatch(fname):
+        return None
+    if allowed_attachments is not None:
+        if fname in allowed_attachments:
+            return f"attachment://{fname}"
+        lower_map = {a.lower(): a for a in allowed_attachments}
+        matched = lower_map.get(fname.lower())
+        if not matched:
+            return None
+        fname = matched
+    return f"attachment://{fname}"
 
 
 def _render_template(text: Any, state: dict[str, Any]) -> str:
@@ -374,7 +399,9 @@ def _normalize_component(raw: Any, idx: int) -> dict[str, Any] | None:
     return comp
 
 
-def _normalize_page(raw: Any, idx: int) -> dict[str, Any]:
+def _normalize_page(
+    raw: Any, idx: int, *, allowed_attachments: set[str] | None = None
+) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raw = {}
     page_id = _truncate(raw.get("id") or f"page_{idx}", 64) or f"page_{idx}"
@@ -404,14 +431,16 @@ def _normalize_page(raw: Any, idx: int) -> dict[str, Any]:
         "description": _truncate(raw.get("description"), 4000) if raw.get("description") else "",
         "color": raw.get("color"),
         "footer": _truncate(raw.get("footer"), 2048) if raw.get("footer") else "",
-        "thumbnail": _safe_http_url(raw.get("thumbnail")),
-        "image": _safe_http_url(raw.get("image")),
+        "thumbnail": _safe_image_url(raw.get("thumbnail"), allowed_attachments),
+        "image": _safe_image_url(raw.get("image"), allowed_attachments),
         "fields": fields,
         "components": page_components,
     }
 
 
-def normalize_ui_spec(spec: dict[str, Any]) -> dict[str, Any]:
+def normalize_ui_spec(
+    spec: dict[str, Any], *, allowed_attachments: set[str] | None = None
+) -> dict[str, Any]:
     """Validate and normalize an LLM-provided UI spec into a safe internal structure."""
     if not isinstance(spec, dict):
         raise ValueError("UI spec must be a JSON object.")
@@ -420,14 +449,14 @@ def normalize_ui_spec(spec: dict[str, Any]) -> dict[str, Any]:
     pages: list[dict[str, Any]] = []
     if isinstance(raw_pages, list) and raw_pages:
         for idx, p in enumerate(raw_pages[:MAX_PAGES]):
-            pages.append(_normalize_page(p, idx))
+            pages.append(_normalize_page(p, idx, allowed_attachments=allowed_attachments))
     else:
         raw_embed = spec.get("embed")
         if isinstance(raw_embed, dict):
-            pages.append(_normalize_page(raw_embed, 0))
+            pages.append(_normalize_page(raw_embed, 0, allowed_attachments=allowed_attachments))
         else:
             # Forgiving fallback when top-level title/description/fields are passed directly.
-            pages.append(_normalize_page(spec, 0))
+            pages.append(_normalize_page(spec, 0, allowed_attachments=allowed_attachments))
 
     shared_components: list[dict[str, Any]] = []
     if isinstance(spec.get("components"), list):
@@ -437,7 +466,7 @@ def normalize_ui_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 shared_components.append(norm)
 
     has_embed_content = any(
-        p["title"] or p["description"] or p["fields"] or p["image"] for p in pages
+        p["title"] or p["description"] or p["fields"] or p["image"] or p["thumbnail"] for p in pages
     )
     has_components = bool(shared_components) or any(p["components"] for p in pages)
     if not has_embed_content and not has_components:
@@ -640,8 +669,9 @@ class GenerativeUIView(discord.ui.View):
         *,
         owner_id: str | None = None,
         callback_handler: UICallbackHandler | None = None,
+        allowed_attachments: set[str] | None = None,
     ):
-        self.spec = normalize_ui_spec(spec)
+        self.spec = normalize_ui_spec(spec, allowed_attachments=allowed_attachments)
         super().__init__(timeout=self.spec["timeout"])
         self.owner_id = str(owner_id) if owner_id is not None else None
         self.public: bool = self.spec["public"]
@@ -1142,8 +1172,14 @@ def build_generative_ui(
     *,
     owner_id: str | None = None,
     callback_handler: UICallbackHandler | None = None,
+    allowed_attachments: set[str] | None = None,
 ) -> tuple[discord.Embed, GenerativeUIView]:
     """Validate spec and construct the initial (Embed, GenerativeUIView) pair."""
-    view = GenerativeUIView(spec, owner_id=owner_id, callback_handler=callback_handler)
+    view = GenerativeUIView(
+        spec,
+        owner_id=owner_id,
+        callback_handler=callback_handler,
+        allowed_attachments=allowed_attachments,
+    )
     embed = view.build_embed()
     return embed, view

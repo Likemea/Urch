@@ -452,6 +452,7 @@ class PollinationsMCPClient:
         enforce_quota: bool = True,
         attach_media: bool = True,
         turn_id: str | None = None,
+        max_output_chars: int = MAX_MCP_OUTPUT_CHARS,
     ) -> tuple[str, list[discord.File]]:
         """Invoke a tool on a Pollinations MCP server with anti-drain quotas and usage logging."""
         if server_id not in MCP_SERVERS:
@@ -563,9 +564,10 @@ class PollinationsMCPClient:
             if is_metered:
                 self.quota_guard.record_spend(cost)
 
+            cap = max(256, int(max_output_chars or MAX_MCP_OUTPUT_CHARS))
             combined = "\n".join(text_parts).strip() or "(No text output)"
-            if len(combined) > MAX_MCP_OUTPUT_CHARS:
-                combined = combined[:MAX_MCP_OUTPUT_CHARS] + "\n… (truncated)"
+            if len(combined) > cap:
+                combined = combined[:cap] + "\n… (truncated)"
 
             # Help the LLM self-correct invalid arguments by appending the exact tool schema once.
             if is_error:
@@ -575,7 +577,7 @@ class PollinationsMCPClient:
                 except Exception:
                     combined = f"MCP tool error: {combined}"
 
-            return combined[:MAX_MCP_OUTPUT_CHARS], files
+            return combined[:cap], files
 
         except TimeoutError:
             elapsed_s = time.perf_counter() - start_ts

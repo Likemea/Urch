@@ -422,3 +422,69 @@ async def test_dispatcher_strips_summary_and_forwards_turn_id():
         )
         assert out_sb == "sbx ok"
         assert mock_sbx.call_args.kwargs["turn_id"] == "turn_xyz"
+
+
+@pytest.mark.asyncio
+async def test_cloud_sandbox_output_files_exports_safe_text_and_blocks_binary():
+    mgr = CloudSandboxManager()
+
+    # Reject binary extensions, path traversal, and >4 files before spawning a sandbox.
+    err_bin = await mgr.run("echo hi", output_files=["chart.png"], user_id="u1")
+    assert "unsupported output_files type" in err_bin.lower()
+
+    err_trav = await mgr.run("echo hi", output_files=["../secret.py"], user_id="u1")
+    assert "invalid output_files path" in err_trav.lower()
+
+    err_many = await mgr.run(
+        "echo hi", output_files=["a.py", "b.py", "c.py", "d.py", "e.py"], user_id="u1"
+    )
+    assert "at most 4" in err_many.lower()
+
+    calls: list[tuple[str, dict, int | None]] = []
+
+    async def fake_machines(
+        tool_name: str,
+        arguments: dict,
+        timeout: int = 20,
+        *,
+        max_output_chars: int | None = None,
+    ):
+        calls.append((tool_name, dict(arguments), max_output_chars))
+        if tool_name == "create_sandbox":
+            return '{"sandboxId": "sbx_export_1"}', False
+        if tool_name == "run_command":
+            return "built ok", False
+        if tool_name == "read_file":
+            if arguments["path"].endswith(".html"):
+                return "<h1>Hello</h1>", False
+            return "a,b\n1,2\n", False
+        if tool_name == "pause_sandbox":
+            return '{"status": "paused"}', False
+        return "ok", False
+
+    collected: list[discord.File] = []
+    with (
+        patch.object(mgr, "_machines_call", side_effect=fake_machines),
+        patch(
+            "systems.ai.cloud_sandbox.mcp_client.quota_guard.check_and_consume",
+            return_value=(True, ""),
+        ),
+    ):
+        out = await mgr.run(
+            "python build.py",
+            output_files=["index.html", "/tmp/report.csv"],
+            collected_files=collected,
+            user_id="u1",
+        )
+
+    assert "built ok" in out
+    assert "Exported 'index.html'" in out
+    assert "Exported 'report.csv'" in out
+    assert [f.filename for f in collected] == ["index.html", "report.csv"]
+    assert collected[0].fp.read() == b"<h1>Hello</h1>"
+    assert collected[1].fp.read() == b"a,b\n1,2\n"
+
+    read_calls = [c for c in calls if c[0] == "read_file"]
+    assert len(read_calls) == 2
+    assert all(c[2] == 100_000 for c in read_calls)
+    assert any(c[0] == "pause_sandbox" for c in calls)

@@ -9,11 +9,15 @@ and unconditionally pauses sandboxes when not in use ($0 paused cost).
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import os
 import re
 import time
 from collections import OrderedDict
 from typing import Any
+
+import discord
 
 from systems.ai.mcp_client import mcp_client
 from systems.ai.quota import compute_quota, format_exhausted_notice
@@ -24,7 +28,55 @@ MAX_CONCURRENT_CLOUD_SANDBOXES = 2
 MAX_TRACKED_SANDBOXES = 6
 MAX_UPLOAD_FILES = 5
 MAX_UPLOAD_FILE_BYTES = 64 * 1024
+MAX_EXPORT_FILES = 4
+MAX_EXPORT_FILE_CHARS = 100_000
 MAX_SANDBOX_OUTPUT_CHARS = 3500
+
+# Text/code/web formats safely readable via machines' native text `read_file` tool.
+ALLOWED_TEXT_EXPORT_EXTS = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".csv",
+        ".tsv",
+        ".json",
+        ".jsonl",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".xml",
+        ".ini",
+        ".cfg",
+        ".log",
+        ".html",
+        ".htm",
+        ".css",
+        ".svg",
+        ".js",
+        ".mjs",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".py",
+        ".sh",
+        ".sql",
+        ".rs",
+        ".go",
+        ".c",
+        ".h",
+        ".cpp",
+        ".hpp",
+        ".java",
+        ".cs",
+        ".rb",
+        ".php",
+        ".lua",
+        ".r",
+        ".tex",
+        ".diff",
+        ".patch",
+    }
+)
 
 # Strictly allowlisted templates with live /alpha/e2b/pricing per-second rates.
 ALLOWED_SANDBOX_TEMPLATES: dict[str, dict[str, Any]] = {
@@ -92,17 +144,22 @@ class CloudSandboxManager:
         self._active_sandbox_ids: set[str] = set()
 
     async def _machines_call(
-        self, tool_name: str, arguments: dict[str, Any], timeout: int = 20
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        timeout: int = 20,
+        *,
+        max_output_chars: int | None = None,
     ) -> tuple[str, bool]:
         """Low-level call to Pollinations `machines` MCP (quota managed at sandbox level)."""
-        out, _ = await mcp_client.call_tool(
-            "machines",
-            tool_name,
-            arguments,
-            timeout=timeout,
-            enforce_quota=False,
-            attach_media=False,
-        )
+        kwargs: dict[str, Any] = {
+            "timeout": timeout,
+            "enforce_quota": False,
+            "attach_media": False,
+        }
+        if max_output_chars is not None:
+            kwargs["max_output_chars"] = max_output_chars
+        out, _ = await mcp_client.call_tool("machines", tool_name, arguments, **kwargs)
         is_err = out.startswith("Error:") or out.startswith("MCP tool error:")
         return out, is_err
 
@@ -189,6 +246,8 @@ class CloudSandboxManager:
         template: str = "pollinations",
         timeout: int = MAX_SANDBOX_TIMEOUT_SECONDS,
         files: dict[str, str] | None = None,
+        output_files: list[str] | None = None,
+        collected_files: list[discord.File] | None = None,
         user_id: str | None = None,
         turn_id: str | None = None,
     ) -> str:
@@ -218,6 +277,24 @@ class CloudSandboxManager:
                     return f"Error: Invalid sandbox file path '{fpath}'."
                 if len(str(fcontent).encode("utf-8", errors="replace")) > MAX_UPLOAD_FILE_BYTES:
                     return f"Error: File '{fpath}' exceeds 64 KB limit."
+
+        export_paths: list[str] = []
+        if output_files:
+            if not isinstance(output_files, list) or len(output_files) > MAX_EXPORT_FILES:
+                return f"Error: At most {MAX_EXPORT_FILES} output_files may be exported per run."
+            for raw_path in output_files:
+                fpath = str(raw_path or "").strip()
+                if not _is_safe_sandbox_path(fpath):
+                    return f"Error: Invalid output_files path '{fpath}'."
+                bname = os.path.basename(fpath)
+                _, ext = os.path.splitext(bname.lower())
+                if not bname or ext not in ALLOWED_TEXT_EXPORT_EXTS:
+                    return (
+                        f"Error: Unsupported output_files type '{bname or fpath}'. "
+                        "Only text/code/web files (.py, .html, .js, .css, .svg, .csv, .json, .md, .txt, etc.) "
+                        "can be exported from cloud_sandbox."
+                    )
+                export_paths.append(fpath)
 
         tpl_cfg = ALLOWED_SANDBOX_TEMPLATES[tpl]
         uid = str(user_id or "anonymous")
@@ -286,9 +363,32 @@ class CloudSandboxManager:
                 if is_err:
                     status = "error"
                     error_code = "COMMAND_ERROR"
+
+                export_notes: list[str] = []
+                if export_paths and not is_err:
+                    for fpath in export_paths:
+                        r_out, r_err = await self._machines_call(
+                            "read_file",
+                            {"sandboxId": sandbox_id, "path": fpath},
+                            timeout=12,
+                            max_output_chars=MAX_EXPORT_FILE_CHARS,
+                        )
+                        if r_err:
+                            export_notes.append(f"Failed to export '{fpath}': {r_out[:120]}")
+                            continue
+                        bname = os.path.basename(fpath)
+                        raw_bytes = r_out.encode("utf-8", errors="replace")
+                        if collected_files is not None:
+                            collected_files.append(
+                                discord.File(fp=io.BytesIO(raw_bytes), filename=bname)
+                            )
+                        export_notes.append(f"Exported '{bname}' ({len(raw_bytes)} bytes)")
+
                 cleaned = out.replace("```", "`\u200b``")
                 if len(cleaned) > MAX_SANDBOX_OUTPUT_CHARS:
                     cleaned = cleaned[:MAX_SANDBOX_OUTPUT_CHARS] + "\n… (truncated)"
+                if export_notes:
+                    cleaned = f"{cleaned}\n\n" + "\n".join(export_notes)
                 return f"[CloudSandbox:{tpl}]\n{cleaned}"
 
             except TimeoutError:

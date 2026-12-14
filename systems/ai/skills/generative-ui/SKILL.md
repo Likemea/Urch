@@ -10,6 +10,7 @@ Use `render_ui` whenever the user asks for clickable buttons, dropdowns, interac
 - **Single screen**: pass `embed` + `components` (plus optional `state`).
 - **Multi-screen (quizzes, flashcards, guides, CYOA)**: pass `pages` (each page is an embed with `id`, `title`, `description`, `color`, `fields`, and optional page-local `components`). Top-level `components` appear on every page.
 - **Live state**: define `state: {"score": 0, ...}` and reference `{score}`, `{page}`, `{total_pages}` inside any `title`, `description`, `footer`, `field.value`, button `label`, or `reply` text.
+- **Illustrated embeds & chart dashboards**: `image` and `thumbnail` accept `https://...` URLs or `attachment://<filename>` for image files generated earlier in the same turn (from `generate_media`, `execute_code`, or `mcp_media` — each tool reports its exact `attachment://...` filename). Each page in `pages` can reference its own attached chart or scene image.
 - **Colors**: `blurple`, `blue`, `green`, `red`, `gold`, `orange`, `purple`, `pink`, `teal`, `dark`, or `#RRGGBB`.
 - **Button styles**: `primary` (blurple), `secondary` (gray), `success` (green), `danger` (red), `link` (requires `url`).
 - **Auto-layout**: rows pack automatically (5 buttons or 1 select per row, max 5 rows). Keep labels short and crisp.

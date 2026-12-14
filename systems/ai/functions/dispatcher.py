@@ -5,6 +5,7 @@ Manages argument parsing, execution safety, and delivery queue attachments.
 """
 
 import json
+import os
 from typing import Any
 
 from systems.ai.catalog import DEFAULT_IMAGE_MODEL, catalog
@@ -22,6 +23,38 @@ from systems.ai.quota import compute_quota, format_exhausted_notice
 from systems.ai.skills import skill_registry
 from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
 from systems.game.utils import get_user_ai_params
+
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
+def _queue_files(context: dict, new_files: list[Any]) -> list[str]:
+    """Append Discord File objects to context['files'], deduplicating colliding filenames."""
+    queued = context.setdefault("files", [])
+    existing = {
+        str(getattr(f, "filename", "")).lower() for f in queued if getattr(f, "filename", None)
+    }
+    names: list[str] = []
+    for f in new_files:
+        fname = str(getattr(f, "filename", "") or "").strip()
+        if fname:
+            if fname.lower() in existing:
+                stem, ext = os.path.splitext(fname)
+                idx = 2
+                while f"{stem}_{idx}{ext}".lower() in existing:
+                    idx += 1
+                fname = f"{stem}_{idx}{ext}"
+                f.filename = fname
+            existing.add(fname.lower())
+            names.append(fname)
+        queued.append(f)
+    return names
+
+
+def _attachment_hint(filenames: list[str]) -> str:
+    imgs = [f"attachment://{n}" for n in filenames if n.lower().endswith(_IMAGE_EXTS)]
+    if not imgs:
+        return ""
+    return f" Embed in render_ui via: {', '.join(imgs)}."
 
 
 async def _load_user_media_prefs(context: dict) -> dict:
@@ -83,7 +116,10 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
             code = args.get("code", "")
             output_text, generated_files = await run_sandboxed_python(code)
             if generated_files:
-                context.setdefault("files", []).extend(generated_files)
+                queued_names = _queue_files(context, generated_files)
+                hint = _attachment_hint(queued_names)
+                if hint:
+                    output_text = f"{output_text}\n{hint.strip()}"
             return output_text, generated_files
 
         elif tool_name in ["generate_media", "generate_image", "generate_audio"]:
@@ -210,10 +246,11 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
 
                 discord_file = await generate_image(**gen_kwargs)
                 if discord_file:
-                    context.setdefault("files", []).append(discord_file)
+                    queued_names = _queue_files(context, [discord_file])
+                    hint = _attachment_hint(queued_names)
                     output_text = (
-                        f"Successfully generated '{prompt}' using '{model}'{quota_fallback_note}."
-                        f"The image has been attached to the delivery queue."
+                        f"Successfully generated '{prompt}' using '{model}'{quota_fallback_note}. "
+                        f"The image has been attached to the delivery queue.{hint}"
                     )
                     return output_text, discord_file
                 else:
@@ -306,7 +343,10 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                 turn_id=context.get("turn_id"),
             )
             if generated_files:
-                context.setdefault("files", []).extend(generated_files)
+                queued_names = _queue_files(context, generated_files)
+                hint = _attachment_hint(queued_names)
+                if hint:
+                    output_text = f"{output_text}\n{hint.strip()}"
             return output_text, generated_files or None
 
         elif tool_name == "cloud_sandbox":
@@ -314,6 +354,7 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
             template = str(args.get("template") or "pollinations")
             timeout = args.get("timeout", 30)
             files_map = args.get("files")
+            output_files = args.get("output_files")
 
             bot = context.get("bot")
             safeguard_func = (
@@ -335,15 +376,20 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
                     None,
                 )
 
+            exported_files: list[Any] = []
             output_text = await cloud_sandbox_manager.run(
                 command,
                 template=template,
                 timeout=timeout,
                 files=files_map if isinstance(files_map, dict) else None,
+                output_files=output_files if isinstance(output_files, list) else None,
+                collected_files=exported_files,
                 user_id=context.get("user_id"),
                 turn_id=context.get("turn_id"),
             )
-            return output_text, None
+            if exported_files:
+                _queue_files(context, exported_files)
+            return output_text, exported_files or None
 
         elif tool_name == "read_channel":
             channel = context.get("channel")
@@ -363,8 +409,17 @@ async def dispatch_tool_call(tool_name: str, arguments_json: str, context: dict)
             return output_text, None
 
         elif tool_name == "render_ui":
+            allowed_attachments = {
+                str(f.filename)
+                for f in (context.get("files") or [])
+                if getattr(f, "filename", None)
+            }
             try:
-                embed, view = build_generative_ui(args, owner_id=context.get("user_id"))
+                embed, view = build_generative_ui(
+                    args,
+                    owner_id=context.get("user_id"),
+                    allowed_attachments=allowed_attachments,
+                )
             except ValueError as ve:
                 return f"Error: Invalid render_ui spec: {ve}", None
 

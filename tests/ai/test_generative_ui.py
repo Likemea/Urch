@@ -459,3 +459,57 @@ async def test_modal_chaining_ask_urch_enforces_owner_and_hands_off_state():
     submit_ix.response.edit_message.assert_awaited_once()
     assert "Guess: CRANE" in submit_ix.response.edit_message.call_args.kwargs["embed"].description
     view.stop()
+
+
+@pytest.mark.asyncio
+async def test_attachment_urls_validated_against_queued_files():
+    spec = {
+        "pages": [
+            {
+                "id": "p1",
+                "title": "Chart 1",
+                "image": "attachment://CHART.PNG",
+                "thumbnail": "attachment://../escape.png",
+            },
+            {
+                "id": "p2",
+                "title": "Chart 2",
+                "image": "attachment://not_queued.png",
+            },
+        ]
+    }
+    embed, view = build_generative_ui(spec, owner_id="1", allowed_attachments={"chart.png"})
+    assert embed.image.url == "attachment://chart.png"
+    assert embed.thumbnail.url is None
+    assert view.pages[1]["image"] is None
+    view.stop()
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_queues_deduped_files_and_binds_in_render_ui():
+    import io
+    from unittest.mock import AsyncMock, patch
+
+    f1 = discord.File(io.BytesIO(b"png1"), filename="plot.png")
+    f2 = discord.File(io.BytesIO(b"png2"), filename="plot.png")
+    ctx: dict = {"files": [], "user_id": "42"}
+
+    with patch(
+        "systems.ai.functions.dispatcher.run_sandboxed_python",
+        new=AsyncMock(return_value=("done", [f1, f2])),
+    ):
+        out, _ = await dispatch_tool_call("execute_code", '{"code": "pass"}', ctx)
+
+    assert "attachment://plot.png" in out
+    assert "attachment://plot_2.png" in out
+    assert [f.filename for f in ctx["files"]] == ["plot.png", "plot_2.png"]
+
+    ui_out, view = await dispatch_tool_call(
+        "render_ui",
+        '{"pages": [{"title": "A", "image": "attachment://plot.png"}, {"title": "B", "image": "attachment://plot_2.png"}]}',
+        ctx,
+    )
+    assert "Interactive UI queued" in ui_out
+    assert ctx["ui_payload"]["embed"].image.url == "attachment://plot.png"
+    assert view.pages[1]["image"] == "attachment://plot_2.png"
+    view.stop()
