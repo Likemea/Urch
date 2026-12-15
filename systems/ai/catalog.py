@@ -7,6 +7,7 @@ canonical + alias + legacy resolution, and health-aware fallback selection.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from typing import Any
 
@@ -17,6 +18,8 @@ POLLINATIONS_MODELS_URL = "https://gen.pollinations.ai/models"
 # Budget ceilings (1 Pollen == $1 USD). Strictly FREE and QUEST (paid_only=False) official models.
 MAX_TEXT_COST_PER_M_TOKENS = 7.5
 MAX_TEXT_TOKEN_RATE = MAX_TEXT_COST_PER_M_TOKENS / 1_000_000.0
+MAX_PAID_TEXT_COST_PER_M_TOKENS = 1.0
+MAX_PAID_TEXT_TOKEN_RATE = MAX_PAID_TEXT_COST_PER_M_TOKENS / 1_000_000.0
 MAX_IMAGE_COST_USD = 0.0055
 NON_FLAT_IMAGE_TOKEN_ESTIMATE = 1024.0
 MAX_AUDIO_STT_COST_PER_HOUR = 0.50
@@ -72,31 +75,55 @@ DISCORDBENCH_SCORES: dict[str, float] = {
     "mistral-large-4": 86.8,
     "grok-4.7": 82.9,
     "muse-spark-open": 81.6,
+    "solar-mini-4-5": 81.3,
     "gemini-3.5-flash-lite-vertex": 80.7,
     "deepseek-v4.1-flash-1017": 80.2,
     "nemotron-3-ultra": 80.1,
     "hy4-flash": 79.3,
+    "gpt-5.6-luna": 78.5,
     "gemini-3.1-flash-lite": 78.3,
+    "mimo-v2.6-flash": 78.2,
     "glm-5.3-flash": 76.7,
     "grok-4.3": 76.1,
+    "claude-haiku-5.5": 75.4,
     "grok-4.6": 75.4,
+    "mercury-3": 74.8,
+    "qwen4-35b-a3b": 72.4,
     "nemotron-3.5-lightning": 71.7,
+    "ling-3.0-flash-vl": 70.8,
     "grok-4.20": 70.8,
     "minimax-m3": 69.4,
     "gpt-5.4-nano": 68.3,
     "glm-5.3": 68.3,
+    "qwen3.7-flash": 61.2,
     "mistral-large-3": 56.9,
+    "gpt-5-nano": 49.9,
+    "laguna-xs-2.1": 45.0,
+    "mistral-small-3.2": 32.6,
+    "step-5-preview": 31.4,
+    "nova-micro-v1": 30.5,
     "llama-4-maverick": 30.4,
     "llama-3.3-70b": 25.6,
+    "grok-4.20-fast": 20.1,
+    "nemotron-3.5-bolt": 0.0,
 }
 
 # Curated community QUEST models filling gaps where official equivalents are PAID-only or absent.
 ALLOWED_COMMUNITY_MODELS: frozenset[str] = frozenset(
     {
         "community/YoannDev90/qwen3.7-flash",
-        "community/Saauf/nemotron-3.5-super-vl",
         "community/Saauf/laguna-xs-2.1",
-        "community/Saauf/minimax-m3.1-flash",
+    }
+)
+
+# Curated official paid_only text models (<$1/M tokens) unlocked only when POLLINATIONS_PAID_API_KEY is set.
+ALLOWED_PAID_TEXT_MODELS: frozenset[str] = frozenset(
+    {
+        "anthropic/claude-haiku-5.5",
+        "qwen/qwen4-35b-a3b",
+        "upstage/solar-mini-4-5",
+        "inception/mercury-3",
+        "xiaomi/mimo-v2.6-flash",
     }
 )
 
@@ -138,9 +165,13 @@ PREFERRED_SHORT_KEYS: dict[str, str] = {
     "nvidia/nemotron-3-ultra": "nemotron-3-ultra",
     # Curated community QUEST short keys
     "community/YoannDev90/qwen3.7-flash": "qwen3.7-flash",
-    "community/Saauf/nemotron-3.5-super-vl": "nemotron-3.5-super-vl",
     "community/Saauf/laguna-xs-2.1": "laguna-xs-2.1",
-    "community/Saauf/minimax-m3.1-flash": "minimax-m3.1-flash",
+    # Curated official paid_only text short keys
+    "anthropic/claude-haiku-5.5": "claude-haiku-5.5",
+    "qwen/qwen4-35b-a3b": "qwen4-35b-a3b",
+    "upstage/solar-mini-4-5": "solar-mini-4-5",
+    "inception/mercury-3": "mercury-3",
+    "xiaomi/mimo-v2.6-flash": "mimo-v2.6-flash",
     # Image short keys
     "openmoss/moss-image": "moss-image",
     "tongyi-mai/z-image-turbo": "zimage",
@@ -721,34 +752,6 @@ SEED_POLLINATIONS_RAW: list[dict[str, Any]] = [
         "health": {"status": "healthy", "success_rate": 100.0, "requests": 50},
     },
     {
-        "name": "community/Saauf/nemotron-3.5-super-vl",
-        "aliases": ["Saauf/nemotron-3.5-super-vl"],
-        "category": "text",
-        "publisher": "Saauf",
-        "community": True,
-        "paid_only": False,
-        "is_specialized": False,
-        "title": "Nemotron 3.5 Super VL",
-        "description": "1M-context vision-language reasoning model with tool calling.",
-        "input_modalities": ["text", "image", "video"],
-        "output_modalities": ["text"],
-        "tools": True,
-        "reasoning": True,
-        "supported_parameters": [
-            "max_tokens",
-            "max_completion_tokens",
-            "tools",
-            "reasoning_effort",
-        ],
-        "pricing": {
-            "currency": "pollen",
-            "promptTextTokens": "0.0000005",
-            "promptCachedTokens": "0.0000003",
-            "completionTextTokens": "0.0000009",
-        },
-        "health": {"status": "healthy", "success_rate": 96.0, "requests": 50},
-    },
-    {
         "name": "community/Saauf/laguna-xs-2.1",
         "aliases": ["Saauf/laguna-xs-2.1"],
         "category": "text",
@@ -770,34 +773,6 @@ SEED_POLLINATIONS_RAW: list[dict[str, Any]] = [
             "completionTextTokens": "0.0000009",
         },
         "health": {"status": "healthy", "success_rate": 100.0, "requests": 50},
-    },
-    {
-        "name": "community/Saauf/minimax-m3.1-flash",
-        "aliases": ["Saauf/minimax-m3.1-flash"],
-        "category": "text",
-        "publisher": "Saauf",
-        "community": True,
-        "paid_only": False,
-        "is_specialized": False,
-        "title": "MiniMax M3.1 Flash",
-        "description": "1M-context multimodal reasoning model with vision and tool calling.",
-        "input_modalities": ["text", "image", "video"],
-        "output_modalities": ["text"],
-        "tools": True,
-        "reasoning": True,
-        "supported_parameters": [
-            "max_tokens",
-            "max_completion_tokens",
-            "tools",
-            "reasoning_effort",
-        ],
-        "pricing": {
-            "currency": "pollen",
-            "promptTextTokens": "0.0000004",
-            "promptCachedTokens": "0.0000002",
-            "completionTextTokens": "0.0000006",
-        },
-        "health": {"status": "healthy", "success_rate": 98.0, "requests": 50},
     },
     # Safety specialized model (truly FREE)
     {
@@ -1038,25 +1013,36 @@ def classify_access_tier(raw: dict[str, Any]) -> str:
     return "quest" if has_nonzero_rate else "free"
 
 
-def is_model_within_budget(raw: dict[str, Any]) -> bool:
-    """Enforce Urch's FREE+QUEST policy (official + allowlisted community) and cost ceilings."""
+def _has_paid_pollinations_key() -> bool:
+    return bool(os.environ.get("POLLINATIONS_PAID_API_KEY", "").strip())
+
+
+def is_model_within_budget(raw: dict[str, Any], *, allow_paid_text: bool | None = None) -> bool:
+    """Enforce Urch's FREE+QUEST policy (+ optional allowlisted paid text) and cost ceilings."""
     name = raw.get("name")
     if name in EXCLUDED_MODELS:
         return False
     if raw.get("community", False) and name not in ALLOWED_COMMUNITY_MODELS:
-        return False
-    if raw.get("paid_only", False):
         return False
 
     category = (raw.get("category") or "").lower()
     if category in EXCLUDED_CATEGORIES:
         return False
 
+    if raw.get("paid_only", False):
+        paid_enabled = _has_paid_pollinations_key() if allow_paid_text is None else allow_paid_text
+        if not paid_enabled or category != "text" or name not in ALLOWED_PAID_TEXT_MODELS:
+            return False
+
     pricing = raw.get("pricing") or {}
 
     if category == "text":
         prompt_rate = _to_float(pricing.get("promptTextTokens"))
         comp_rate = _to_float(pricing.get("completionTextTokens"))
+        if raw.get("paid_only", False):
+            return prompt_rate < MAX_PAID_TEXT_TOKEN_RATE and comp_rate < MAX_PAID_TEXT_TOKEN_RATE
+        if raw.get("paid_only", False):
+            return prompt_rate < MAX_PAID_TEXT_TOKEN_RATE and comp_rate < MAX_PAID_TEXT_TOKEN_RATE
         return prompt_rate <= MAX_TEXT_TOKEN_RATE and comp_rate <= MAX_TEXT_TOKEN_RATE
 
     if category == "image":
@@ -1100,7 +1086,7 @@ def is_model_healthy(entry: dict[str, Any]) -> bool:
 
 def compute_rate_limit_tier(entry: dict[str, Any]) -> str:
     """Map model pricing to 'light', 'medium', or 'heavy' rate-limit tier."""
-    if entry.get("provider") != "pollinations":
+    if entry.get("provider") not in ("pollinations", "pollinations_paid"):
         return entry.get("rate_tier", "medium")
     access = entry.get("access_tier", "quest")
     if access == "free":
@@ -1165,7 +1151,7 @@ def _normalize_text_entry(raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": raw["name"],
         "disp": raw.get("title") or raw["name"].split("/")[-1],
-        "provider": "pollinations",
+        "provider": "pollinations_paid" if access_tier == "paid" else "pollinations",
         "publisher": raw.get("publisher") or "",
         "access_tier": access_tier,
         "aliases": list(raw.get("aliases") or []),
@@ -1191,7 +1177,7 @@ def _normalize_media_entry(raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": raw["name"],
         "disp": raw.get("title") or raw["name"].split("/")[-1],
-        "provider": "pollinations",
+        "provider": "pollinations_paid" if access_tier == "paid" else "pollinations",
         "publisher": raw.get("publisher") or "",
         "category": raw.get("category") or "",
         "access_tier": access_tier,
@@ -1519,6 +1505,8 @@ class ModelCatalog:
         vertex_providers = ("vertex", "vertex_meta")
 
         def _is_disallowed(entry: dict[str, Any]) -> bool:
+            if entry.get("access_tier") == "paid":
+                return True
             if not allow_vertex and entry.get("provider") in vertex_providers:
                 return True
             if not allow_metered and entry.get("access_tier") not in ("free", "external"):
@@ -1569,7 +1557,11 @@ class ModelCatalog:
 
     def get_health_summary(self) -> dict[str, Any]:
         counts = {"healthy": 0, "degraded": 0, "down": 0, "unknown": 0}
-        polli_text = [m for m in self.models.values() if m.get("provider") == "pollinations"]
+        polli_text = [
+            m
+            for m in self.models.values()
+            if m.get("provider") in ("pollinations", "pollinations_paid")
+        ]
         for entry in (
             polli_text
             + list(self.image_models.values())

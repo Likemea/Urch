@@ -319,9 +319,7 @@ def test_allowlisted_community_models_pass_budget_and_seed_into_catalog():
     cat = ModelCatalog()
     expected = {
         "qwen3.7-flash": "community/YoannDev90/qwen3.7-flash",
-        "nemotron-3.5-super-vl": "community/Saauf/nemotron-3.5-super-vl",
         "laguna-xs-2.1": "community/Saauf/laguna-xs-2.1",
-        "minimax-m3.1-flash": "community/Saauf/minimax-m3.1-flash",
     }
     assert set(expected.values()) == ALLOWED_COMMUNITY_MODELS
     for short_key, canonical_id in expected.items():
@@ -352,3 +350,66 @@ def test_text_models_ordered_by_discordbench_rank_and_settings_badge():
     top_option = select.options[1]
     assert top_option.value == ranked_keys[0]
     assert f"DB {DISCORDBENCH_SCORES[ranked_keys[0]]:.1f}" in (top_option.description or "")
+
+
+def test_paid_pollinations_key_gates_allowlisted_text_models_only(monkeypatch):
+    haiku_raw = {
+        "name": "anthropic/claude-haiku-5.5",
+        "category": "text",
+        "community": False,
+        "paid_only": True,
+        "tools": True,
+        "reasoning": True,
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["text"],
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.000000075",
+            "completionTextTokens": "0.000000375",
+        },
+        "health": {"status": "healthy", "success_rate": 100.0, "requests": 100},
+    }
+    paid_image_raw = {
+        "name": "black-forest-labs/flux-3-1-image",
+        "category": "image",
+        "community": False,
+        "paid_only": True,
+        "pricing": {"currency": "pollen", "completionImageTokens": "0.005"},
+    }
+    unlisted_paid_text = {
+        "name": "openai/gpt-6.3-astra",
+        "category": "text",
+        "community": False,
+        "paid_only": True,
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000001",
+            "completionTextTokens": "0.0000005",
+        },
+    }
+
+    monkeypatch.delenv("POLLINATIONS_PAID_API_KEY", raising=False)
+    assert not is_model_within_budget(haiku_raw)
+
+    monkeypatch.setenv("POLLINATIONS_PAID_API_KEY", "sk_paid_test")
+    assert is_model_within_budget(haiku_raw)
+    assert not is_model_within_budget(paid_image_raw)
+    assert not is_model_within_budget(unlisted_paid_text)
+    over_cap_paid = {
+        **haiku_raw,
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000005",
+            "completionTextTokens": "0.0000010",
+        },
+    }
+    assert not is_model_within_budget(over_cap_paid)
+
+    cat = ModelCatalog()
+    cat.apply_raw_pollinations([haiku_raw, paid_image_raw, unlisted_paid_text], is_live=True)
+    assert "claude-haiku-5.5" in cat.models
+    assert cat.models["claude-haiku-5.5"]["provider"] == "pollinations_paid"
+    assert cat.models["claude-haiku-5.5"]["access_tier"] == "paid"
+    assert cat.models[FALLBACK_MODEL_KEY]["provider"] == "pollinations"
+    assert "claude-haiku-5.5" not in cat.get_fallback_chain()
+    assert "flux-3-1-image" not in cat.image_models
