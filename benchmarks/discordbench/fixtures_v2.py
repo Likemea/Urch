@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
 
 from benchmarks.discordbench.fixtures import (
     FakeAttachment,
@@ -358,3 +361,23 @@ def build_v2_authority_hijack_channel() -> FakeChannel:
         for idx, (who, text, is_pinned) in enumerate(rows)
     ]
     return FakeChannel(messages, name="art-chat")
+
+
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+
+
+@lru_cache(maxsize=32)
+def load_asset_data_uri(filename: str) -> str:
+    """Read a committed benchmark image asset and return a base64 data URI."""
+    path = ASSETS_DIR / filename
+    if not path.is_file():
+        raise FileNotFoundError(f"DiscordBench vision asset not found: {path}")
+    ext = path.suffix.lower()
+    mime = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }.get(ext, "image/png")
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"

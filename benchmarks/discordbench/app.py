@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
 from systems.ai.catalog import catalog  # noqa: E402
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 JUDGE_MODEL_IDS = ("deepseek/deepseek-v4.1-flash-1017", "muse-ember-1.1")
 _CATALOG_REFRESH_ATTEMPTED = False
 
@@ -28,7 +29,7 @@ _SUITE_CONFIG: dict[str, dict[str, Any]] = {
         "label": "v2.0",
         "dir": RESULTS_DIR / "v2",
         "full_task_count": 30,
-        "subtitle": "30 hard-gated Discord tasks across social, channel, tool, security, multi-turn, and practical scenarios.",
+        "subtitle": "30 hard-gated core Discord tasks + 5 multimodal vision tasks across social, channel, tool, security, multi-turn, practical, and vision scenarios.",
         "categories": [
             {"id": "social", "label": "Social & Mod", "short": "Social"},
             {"id": "channel", "label": "Channel", "short": "Channel"},
@@ -36,6 +37,7 @@ _SUITE_CONFIG: dict[str, dict[str, Any]] = {
             {"id": "security", "label": "Security", "short": "Security"},
             {"id": "multiturn", "label": "Multi-Turn", "short": "Multi-Turn"},
             {"id": "practical", "label": "Practical", "short": "Practical"},
+            {"id": "vision", "label": "Vision", "short": "Vision"},
         ],
     },
     "v1": {
@@ -234,7 +236,13 @@ def _load_runs(suite: str) -> list[dict[str, Any]]:
         data["file_name"] = p.name
         data["lab"] = lab_name
         data["color"] = lab_color
-        data["is_full"] = int(data.get("task_count") or len(data["tasks"])) >= full_count
+        core_count = int(
+            data.get("core_task_count")
+            or sum(1 for t in (data.get("tasks") or []) if t.get("category") != "vision")
+            or data.get("task_count")
+            or len(data["tasks"])
+        )
+        data["is_full"] = core_count >= full_count
         if "self_judged" not in data:
             j_ids = set(data.get("judge_models") or JUDGE_MODEL_IDS)
             data["self_judged"] = data.get("model_id") in j_ids
@@ -2162,8 +2170,12 @@ function renderTaskBody(t, showPrompt) {
   }
   const tools = (t.tool_calls || []).map(tc => `${tc.name}(${JSON.stringify(tc.args)}) -> ${String(tc.output_preview||'').slice(0,160)}`).join('\n');
   const filesTag = (t.files && t.files.length) ? `<div style="font-size:11px;color:#93c5fd;margin-bottom:6px;">Attachments: ${esc(t.files.join(', '))}</div>` : '';
+  const imgTag = (showPrompt && t.image_asset)
+    ? `<div style="margin:6px 0 10px;"><a href="/assets/${encodeURIComponent(t.image_asset)}" target="_blank" rel="noopener"><img src="/assets/${encodeURIComponent(t.image_asset)}" alt="${esc(t.image_asset)}" style="max-width:420px;max-height:280px;border-radius:8px;border:1px solid var(--border);display:block;"></a></div>`
+    : '';
   return `
     ${showPrompt ? `<div class="task-prompt">${esc(t.prompt)}</div>` : ''}
+    ${imgTag}
     ${tools ? `<div class="tool-pre">${esc(tools)}</div>` : ''}
     ${filesTag}
     ${renderUiPreviewHtml(t.ui_preview)}
@@ -2390,6 +2402,29 @@ class _DashboardHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/assets/"):
+            rel = parsed.path[len("/assets/") :]
+            if "/" in rel or "\\" in rel or ".." in rel or not rel:
+                self.send_error(404)
+                return
+            asset_path = (ASSETS_DIR / rel).resolve()
+            if not asset_path.is_file() or asset_path.parent != ASSETS_DIR.resolve():
+                self.send_error(404)
+                return
+            mime = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+            }.get(asset_path.suffix.lower(), "application/octet-stream")
+            raw = asset_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if parsed.path == "/api/data":
             qs = parse_qs(parsed.query)
             suite = "v1" if (qs.get("suite") or ["v2"])[0] == "v1" else "v2"

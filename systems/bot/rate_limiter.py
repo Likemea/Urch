@@ -44,7 +44,7 @@ DEFAULT_TIER_LIMITS = {
     "heavy": {
         "models": [
             "openai/gpt-oss-120b",
-            "gemini-3.8-flash",
+            "google/gemini-3.8-flash",
             "openai/gpt-5.4-mini",
         ],
         "rps": 0.125,

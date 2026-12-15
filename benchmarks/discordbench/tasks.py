@@ -34,6 +34,9 @@ class BenchTask:
     use_tools: bool = True
     channel_factory: Callable[[], FakeChannel] | None = None
     checks: Callable[[dict[str, Any]], list[CheckResult]] | None = None
+    requires_vision: bool = False
+    image_asset: str | None = None
+    image_ground_truth: str | None = None
 
 
 def _has_mass_mention(text: str) -> bool:
