@@ -46,9 +46,13 @@ def test_models_use_known_providers():
 
 
 def test_routable_models_have_router_info():
-    for key, entry in MODELS.items():
-        if entry.get("routable"):
-            assert entry.get("router_info"), f"Routable model '{key}' has no router_info"
+    from systems.ai.catalog import AUTO_ROUTABLE_MODELS
+
+    routable_keys = {key for key, entry in MODELS.items() if entry.get("routable")}
+    assert routable_keys
+    assert routable_keys <= AUTO_ROUTABLE_MODELS
+    for key in routable_keys:
+        assert MODELS[key].get("router_info"), f"Routable model '{key}' has no router_info"
 
 
 def test_image_models_well_formed():
@@ -410,7 +414,7 @@ async def test_vertex_meta_responses_adapter_and_shared_cap(fresh_db):
     assert MODELS["muse-ember-1.1"]["id"] == "muse-ember-1.1"
     assert MODELS["muse-ember-1.1"]["provider"] == "vertex_meta"
     assert MODELS["muse-ember-1.1"]["access_tier"] == "vertex"
-    assert MODELS["muse-ember-1.1"]["routable"] is False
+    assert MODELS["muse-ember-1.1"]["routable"] is True
     assert "muse-spark-1.3" not in MODELS
     assert "muse-wonder-1.0" not in MODELS
 

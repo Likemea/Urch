@@ -3,6 +3,7 @@
 
 from systems.ai.catalog import (
     ALLOWED_COMMUNITY_MODELS,
+    DISCORDBENCH_SCORES,
     FALLBACK_MODEL_KEY,
     ModelCatalog,
     classify_access_tier,
@@ -328,3 +329,26 @@ def test_allowlisted_community_models_pass_budget_and_seed_into_catalog():
         assert cat.models[short_key]["id"] == canonical_id
         assert cat.models[short_key]["access_tier"] == "quest"
         assert cat.resolve_text_key(canonical_id) == short_key
+
+
+def test_text_models_ordered_by_discordbench_rank_and_settings_badge():
+    from systems.bot.commands.settings import ModelSelect
+
+    cat = ModelCatalog()
+    keys = list(cat.models.keys())
+    ranked_keys = [k for k in keys if k in DISCORDBENCH_SCORES]
+    unranked_keys = [k for k in keys if k not in DISCORDBENCH_SCORES]
+
+    assert ranked_keys
+    assert unranked_keys
+    # Ranked models precede all unranked models and strictly follow DiscordBench order.
+    assert keys[: len(ranked_keys)] == ranked_keys
+    expected_ranked = [k for k in DISCORDBENCH_SCORES if k in cat.models]
+    assert ranked_keys == expected_ranked
+    assert cat.models[ranked_keys[0]]["discordbench_score"] == DISCORDBENCH_SCORES[ranked_keys[0]]
+    assert "discordbench_score" not in cat.models[unranked_keys[0]]
+
+    select = ModelSelect(user_id="1", current_model="Auto", page=0)
+    top_option = select.options[1]
+    assert top_option.value == ranked_keys[0]
+    assert f"DB {DISCORDBENCH_SCORES[ranked_keys[0]]:.1f}" in (top_option.description or "")

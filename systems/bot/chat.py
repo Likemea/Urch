@@ -200,9 +200,7 @@ async def _route_with_hints(user_prompt, history=None, user_params=None, image_u
         "reasoning_effort": "none",
         "max_completion_tokens": 64,
     }
-    default_key = (
-        "gemini-3.5-flash-lite" if "gemini-3.5-flash-lite" in MODELS else FALLBACK_MODEL_KEY
-    )
+    default_key = "gpt-6-luna" if "gpt-6-luna" in MODELS else FALLBACK_MODEL_KEY
     try:
         resp = await call_model_direct(
             "groq",

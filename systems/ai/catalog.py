@@ -34,6 +34,55 @@ DEFAULT_IMAGE_MODEL = "moss-image"
 DEFAULT_TTS_MODEL = "openai/tts-1"
 FALLBACK_MODEL_KEY = "nemotron-3.5-lightning"
 
+# Curated Auto-routing pool verified for Discord reliability, speed, and cost.
+AUTO_ROUTABLE_MODELS: frozenset[str] = frozenset(
+    {
+        "gpt-6-luna",
+        "gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "muse-ember-1.1",
+    }
+)
+
+AUTO_ROUTER_HINTS: dict[str, str] = {
+    "muse-ember-1.1": (
+        "Ultra-fast low-cost model for casual chat, banter, quick Q&A, vision, and fast interactive Discord UIs."
+    ),
+    "gpt-6-luna": (
+        "Ultra-low-cost high-accuracy all-rounder for concise answers, channel investigations, multi-turn tracking, security/moderation, and tool calls."
+    ),
+    "gpt-6.1-terra": (
+        "Mid-tier model for visual/screenshot reasoning, nuanced analysis, and structured multi-step workflows."
+    ),
+    "gpt-6.2-sol": (
+        "Flagship highest-capability model for hard coding, debugging, math/logic proofs, and complex cloud-sandbox or multi-tool engineering."
+    ),
+}
+
+# Synced from DiscordBench v2.0 full runs (`python -m benchmarks.discordbench.runner --sync-ranks`).
+# Dict order breaks score ties (higher gate pass rate, then lower cost/latency).
+DISCORDBENCH_SCORES: dict[str, float] = {
+    "gpt-6-luna": 98.1,
+    "gpt-6.1-terra": 93.6,
+    "muse-ember-1.1": 91.6,
+    "gpt-6.2-sol": 90.2,
+    "kimi-k2.6": 88.7,
+    "gemini-3-flash": 87.9,
+    "mistral-large-4": 86.8,
+    "gemini-3.5-flash-lite-vertex": 80.7,
+    "deepseek-v4.1-flash-1017": 80.2,
+    "hy4-flash": 79.3,
+    "gemini-3.1-flash-lite": 78.3,
+    "glm-5.3-flash": 76.7,
+    "grok-4.3": 76.1,
+    "grok-4.6": 75.4,
+    "nemotron-3.5-lightning": 71.7,
+    "minimax-m3": 69.4,
+    "gpt-5.4-nano": 68.3,
+    "llama-4-maverick": 30.4,
+    "llama-3.3-70b": 25.6,
+}
+
 # Curated community QUEST models filling gaps where official equivalents are PAID-only or absent.
 ALLOWED_COMMUNITY_MODELS: frozenset[str] = frozenset(
     {
@@ -293,14 +342,14 @@ STATIC_EXTERNAL_TEXT_MODELS: dict[str, dict[str, Any]] = {
         "reasoning_effort": True,
         "tools": True,
         "response_format": False,
-        "routable": False,
+        "routable": True,
         "pricing": {
             "promptTextTokens": 0.07 / 1_000_000.0,
             "promptCachedTokens": 0.002 / 1_000_000.0,
             "completionTextTokens": 0.35 / 1_000_000.0,
         },
         "health": {"status": "healthy", "success_rate": 100.0, "requests": 0},
-        "router_info": "Agent Platform Meta Muse Ember 1.1. Fast reasoning, vision, and tool calling.",
+        "router_info": AUTO_ROUTER_HINTS["muse-ember-1.1"],
     },
 }
 
@@ -1114,7 +1163,7 @@ def _normalize_text_entry(raw: dict[str, Any]) -> dict[str, Any]:
         "tools": has_tools,
         "response_format": supports_resp_fmt,
         "supported_parameters": supported_params,
-        "routable": True,
+        "routable": False,
         "pricing": dict(raw.get("pricing") or {}),
         "health": dict(
             raw.get("health") or {"status": "unknown", "success_rate": None, "requests": 0}
@@ -1148,6 +1197,25 @@ def _normalize_media_entry(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _order_by_discordbench(models: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Order text models by DiscordBench v2.0 rank, with unranked models following in original order."""
+    rank_idx = {k: i for i, k in enumerate(DISCORDBENCH_SCORES)}
+    ranked: list[tuple[float, int, str, dict[str, Any]]] = []
+    unranked: list[tuple[str, dict[str, Any]]] = []
+    for key, entry in models.items():
+        score = DISCORDBENCH_SCORES.get(key)
+        if score is not None:
+            entry["discordbench_score"] = score
+            ranked.append((-score, rank_idx[key], key, entry))
+        else:
+            entry.pop("discordbench_score", None)
+            unranked.append((key, entry))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    ordered = {key: entry for _, _, key, entry in ranked}
+    ordered.update(unranked)
+    return ordered
+
+
 class ModelCatalog:
     """Manages Urch's merged live Pollinations + static external model registries."""
 
@@ -1175,9 +1243,13 @@ class ModelCatalog:
         self, raw_models: list[dict[str, Any]], is_live: bool = True
     ) -> None:
         """Filter and rebuild all registries in-place so imported dict references stay current."""
-        new_models: dict[str, dict[str, Any]] = {
-            k: dict(v) for k, v in STATIC_EXTERNAL_TEXT_MODELS.items()
-        }
+        new_models: dict[str, dict[str, Any]] = {}
+        for k, v in STATIC_EXTERNAL_TEXT_MODELS.items():
+            entry = dict(v)
+            entry["routable"] = k in AUTO_ROUTABLE_MODELS
+            if k in AUTO_ROUTER_HINTS:
+                entry["router_info"] = AUTO_ROUTER_HINTS[k]
+            new_models[k] = entry
         external_ids = {v["id"] for v in new_models.values()}
         new_images: dict[str, dict[str, Any]] = {}
         new_audio: dict[str, dict[str, Any]] = {}
@@ -1206,7 +1278,11 @@ class ModelCatalog:
                 if name in external_ids:
                     continue
                 key = _make_short_key(name, new_models)
-                new_models[key] = _normalize_text_entry(raw)
+                entry = _normalize_text_entry(raw)
+                entry["routable"] = key in AUTO_ROUTABLE_MODELS
+                if key in AUTO_ROUTER_HINTS:
+                    entry["router_info"] = AUTO_ROUTER_HINTS[key]
+                new_models[key] = entry
 
             elif cat == "image":
                 key = _make_short_key(name, new_images)
@@ -1241,7 +1317,7 @@ class ModelCatalog:
 
         # Mutate in-place so existing module references (`MODELS`, `MODEL_LIST`, `IMAGE_MODELS`) update.
         self.models.clear()
-        self.models.update(new_models)
+        self.models.update(_order_by_discordbench(new_models))
 
         self.image_models.clear()
         self.image_models.update(new_images)

@@ -444,7 +444,14 @@ class ModelSelect(discord.ui.Select):
             if info.get("tools"):
                 badges.append("Tools")
             tier_tag = info.get("access_tier", info.get("provider", "")).capitalize()
-            meta = f"{tier_tag} • {'/'.join(badges)}" if badges else tier_tag
+            meta_parts = []
+            if info.get("discordbench_score") is not None:
+                meta_parts.append(f"DB {info['discordbench_score']:.1f}")
+            if tier_tag:
+                meta_parts.append(tier_tag)
+            if badges:
+                meta_parts.append("/".join(badges))
+            meta = " • ".join(meta_parts)
             options.append(
                 discord.SelectOption(
                     label=str(info["disp"])[:100],

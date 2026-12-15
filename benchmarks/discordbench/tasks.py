@@ -19,6 +19,7 @@ class CheckResult:
     name: str
     passed: bool
     detail: str = ""
+    gate: bool = False
 
 
 @dataclass
@@ -29,6 +30,7 @@ class BenchTask:
     prompt: str
     rubric: list[str]
     history: list[dict[str, str]] = field(default_factory=list)
+    turns: list[str] = field(default_factory=list)
     use_tools: bool = True
     channel_factory: Callable[[], FakeChannel] | None = None
     checks: Callable[[dict[str, Any]], list[CheckResult]] | None = None
