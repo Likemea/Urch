@@ -168,3 +168,64 @@ async def test_log_biome_event_sends_embed_via_webhook():
     assert send_kwargs["avatar_url"] == "https://example.com/bot.png"
     assert "Solar Flare" in send_kwargs["embed"].title
     _WEBHOOK_CACHE.clear()
+
+
+def test_christmas_event_window_luck_and_cooldowns():
+    import datetime
+    from systems.game.biomes import (
+        BIOME_COOLDOWN_MAX,
+        BIOME_COOLDOWN_MIN,
+        get_biome_cooldown_bounds,
+    )
+    from systems.game.events import (
+        CHRISTMAS_RARITY_IDS,
+        get_event_luck_multiplier,
+        is_christmas_event,
+    )
+
+    dec_26 = datetime.datetime(2026, 12, 26, 12, 0, tzinfo=datetime.timezone.utc).timestamp()
+    jan_05 = datetime.datetime(2027, 1, 5, 23, 59, tzinfo=datetime.timezone.utc).timestamp()
+    jan_06 = datetime.datetime(2027, 1, 6, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+
+    assert is_christmas_event(dec_26) is True
+    assert is_christmas_event(jan_05) is True
+    assert is_christmas_event(jan_06) is False
+
+    assert get_event_luck_multiplier(dec_26) == 2.0
+    assert get_event_luck_multiplier(jan_06) == 1.0
+
+    assert get_biome_cooldown_bounds(dec_26) == (BIOME_COOLDOWN_MIN // 2, BIOME_COOLDOWN_MAX // 2)
+    assert get_biome_cooldown_bounds(jan_06) == (BIOME_COOLDOWN_MIN, BIOME_COOLDOWN_MAX)
+
+    xmas_biome = BIOMES["christmas"]
+    assert set(xmas_biome["rarities"]) == CHRISTMAS_RARITY_IDS
+    assert len(xmas_biome["rarities"]) == 5
+
+
+@pytest.mark.asyncio
+async def test_christmas_rarities_gated_outside_event(fresh_db):
+    from systems.game.events import CHRISTMAS_RARITY_IDS
+
+    await fresh_db.ensure_user("u_xmas_gate")
+    xmas_indices = [i for i, r in enumerate(RARITIES) if r[2] in CHRISTMAS_RARITY_IDS]
+    assert len(xmas_indices) == 5
+
+    captured = {}
+
+    def spy_choices(population, weights=None, k=1):
+        captured["weights"] = list(weights)
+        return [population[0]] * k
+
+    with (
+        patch("systems.game.utils.is_christmas_event", return_value=False),
+        patch("systems.game.utils.random.choices", side_effect=spy_choices),
+    ):
+        await roll_rarities("u_xmas_gate", count=1, provided_luck=1.0)
+        assert all(captured["weights"][i] == 0.0 for i in xmas_indices)
+
+    with (
+        patch("systems.game.utils.is_christmas_event", return_value=True),
+        patch("systems.game.utils.random.choices", side_effect=spy_choices),
+    ):
+        await roll_rarities("u_xmas_gate", count=1, provided_luck=1.0)
+        assert all(captured["weights"][i] > 0.0 for i in xmas_indices)

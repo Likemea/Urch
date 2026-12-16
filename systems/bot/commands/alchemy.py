@@ -149,7 +149,7 @@ class RecipesCommand(
             if not consumed:
                 await _send_response(
                     interaction,
-                    "❌ Failed to consume ingredients. Please try again.",
+                    "❌ Could not deduct ingredients.",
                     ephemeral=True,
                 )
                 return

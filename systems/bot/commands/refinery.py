@@ -10,6 +10,7 @@ from discord.ext import commands
 from systems.core.database import db
 from systems.game.industry import (
     calc_job_progress,
+    calc_max_refinery_qty,
     calc_refinery_batch,
     cancel_industrial_job,
     claim_all_ready_jobs,
@@ -35,7 +36,7 @@ def _recipes_for_tab(tab: str) -> list[str]:
 class RefineQtyModal(discord.ui.Modal, title="Start Refining"):
     amount = discord.ui.TextInput(
         label="Batch quantity",
-        placeholder="e.g. 1, 5, 25",
+        placeholder="e.g. 1, 5, max",
         default="1",
         required=True,
         max_length=8,
@@ -50,15 +51,27 @@ class RefineQtyModal(discord.ui.Modal, title="Start Refining"):
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
 
         raw = str(self.amount.value).replace(",", "").strip()
-        try:
-            qty = int(raw)
-        except ValueError:
-            qty = 0
-
-        if qty <= 0:
-            return await interaction.response.send_message(
-                "Enter a whole number greater than 0.", ephemeral=True
+        if raw.lower() in {"max", "all"}:
+            user = await ensure_user(self.ref_view.user_id)
+            qty = calc_max_refinery_qty(
+                self.ref_view.selected_recipe,
+                self.ref_view.selected_fuel_tier,
+                user,
             )
+            if qty <= 0:
+                return await interaction.response.send_message(
+                    "Not enough materials or fuel.", ephemeral=True
+                )
+        else:
+            try:
+                qty = int(raw)
+            except ValueError:
+                qty = 0
+
+            if qty <= 0:
+                return await interaction.response.send_message(
+                    "Enter a whole number greater than 0, or `max`.", ephemeral=True
+                )
 
         ok, msg = await start_refinery_job(
             self.ref_view.user_id,
@@ -103,6 +116,10 @@ class CancelSlotModal(discord.ui.Modal, title="Cancel Refinery Job"):
         if not job:
             return await interaction.response.send_message(
                 f"No active job in Slot {target_slot + 1}.", ephemeral=True
+            )
+        if calc_job_progress(job)["is_done"]:
+            return await interaction.response.send_message(
+                f"Slot {target_slot + 1} is already ready to claim.", ephemeral=True
             )
 
         ok, msg, _, _ = await cancel_industrial_job(self.ref_view.user_id, job["id"])
@@ -255,12 +272,16 @@ class RefineryView(discord.ui.View):
             self.add_item(RefineryFuelSelect(self))
 
         has_ready = any(calc_job_progress(j, now=now)["is_done"] for j in self.jobs)
+        has_running = any(not calc_job_progress(j, now=now)["is_done"] for j in self.jobs)
         max_slots = get_refinery_slots(self.refinery_tier)
         has_free_slot = len(self.jobs) < max_slots
 
         if self.tab != "stash":
             recipe = REFINERY_RECIPES[self.selected_recipe]
             locked = self.refinery_tier < int(recipe["refinery_tier"])
+            max_qty = calc_max_refinery_qty(
+                self.selected_recipe, self.selected_fuel_tier, self.user_data
+            )
             start_btn = discord.ui.Button(
                 label="▶️ Refine",
                 style=discord.ButtonStyle.success,
@@ -269,6 +290,15 @@ class RefineryView(discord.ui.View):
             )
             start_btn.callback = self.on_start
             self.add_item(start_btn)
+
+            max_btn = discord.ui.Button(
+                label="⚡ Max",
+                style=discord.ButtonStyle.primary,
+                disabled=(locked or not has_free_slot or max_qty < 1),
+                row=3,
+            )
+            max_btn.callback = self.on_start_max
+            self.add_item(max_btn)
 
         claim_btn = discord.ui.Button(
             label="✅ Claim",
@@ -282,7 +312,7 @@ class RefineryView(discord.ui.View):
         cancel_btn = discord.ui.Button(
             label="🛑 Cancel",
             style=discord.ButtonStyle.danger,
-            disabled=not bool(self.jobs),
+            disabled=not has_running,
             row=3,
         )
         cancel_btn.callback = self.on_cancel
@@ -319,6 +349,22 @@ class RefineryView(discord.ui.View):
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
         await interaction.response.send_modal(RefineQtyModal(self))
 
+    async def on_start_max(self, interaction: discord.Interaction):
+        if str(interaction.user.id) != self.user_id:
+            return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
+        await self.refresh_state()
+        qty = calc_max_refinery_qty(self.selected_recipe, self.selected_fuel_tier, self.user_data)
+        if qty < 1:
+            self.status_banner = "❌ Not enough materials or fuel."
+        else:
+            ok, msg = await start_refinery_job(
+                self.user_id, self.selected_recipe, qty, self.selected_fuel_tier
+            )
+            await self.refresh_state()
+            self.status_banner = ("✅ " if ok else "❌ ") + msg
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=await self.format_embed(), view=self)
+
     async def on_claim_ready(self, interaction: discord.Interaction):
         if str(interaction.user.id) != self.user_id:
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
@@ -338,11 +384,15 @@ class RefineryView(discord.ui.View):
         if str(interaction.user.id) != self.user_id:
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
         await self.refresh_state()
-        if not self.jobs:
-            return await interaction.response.send_message("No active jobs.", ephemeral=True)
+        now = time.time()
+        running = [j for j in self.jobs if not calc_job_progress(j, now=now)["is_done"]]
+        if not running:
+            return await interaction.response.send_message(
+                "No running jobs to cancel.", ephemeral=True
+            )
 
-        if len(self.jobs) == 1:
-            ok, msg, _, _ = await cancel_industrial_job(self.user_id, self.jobs[0]["id"])
+        if len(running) == 1:
+            ok, msg, _, _ = await cancel_industrial_job(self.user_id, running[0]["id"])
             await self.refresh_state()
             self.status_banner = ("🛑 " if ok else "❌ ") + msg
             self.rebuild_components()
@@ -350,7 +400,7 @@ class RefineryView(discord.ui.View):
                 embed=await self.format_embed(), view=self
             )
 
-        default_slot = int(self.jobs[0]["slot_idx"]) + 1
+        default_slot = int(running[0]["slot_idx"]) + 1
         await interaction.response.send_modal(CancelSlotModal(self, default_slot))
 
     async def format_embed(self) -> discord.Embed:
@@ -374,7 +424,7 @@ class RefineryView(discord.ui.View):
                 else:
                     slot_lines.append(
                         f"**Slot {slot_num}**: {job['qty']:,}x {r_name} — "
-                        f"`{format_duration(prog['remaining'])}` left "
+                        f"<t:{int(job['ends_at'])}:R> "
                         f"({prog['completed_units']}/{job['qty']})"
                     )
             embed.add_field(
@@ -429,18 +479,19 @@ class RefineryView(discord.ui.View):
             out_lines = [
                 f"{amt:,}x {get_item_display_name(k)}" for k, amt in recipe["output"].items()
             ]
-            lock_note = (
-                f"\n🔒 Requires Refinery Tier {recipe['refinery_tier']}"
-                if self.refinery_tier < int(recipe["refinery_tier"])
-                else ""
+            locked = self.refinery_tier < int(recipe["refinery_tier"])
+            lock_note = f"\n🔒 Requires Refinery Tier {recipe['refinery_tier']}" if locked else ""
+            max_qty = calc_max_refinery_qty(
+                self.selected_recipe, self.selected_fuel_tier, self.user_data
             )
+            max_note = f"\n**Max:** {max_qty:,}" if not locked else ""
             embed.add_field(
                 name=f"{recipe['name']} (Tier {recipe['refinery_tier']})",
                 value=(
                     f"**Output:** {', '.join(out_lines)}\n"
                     f"**Time:** `{format_duration(batch['unit_seconds'])}` per batch "
                     f"(`{int(batch['speed_mult'])}x` speed • Min T{recipe['min_fuel_tier']} Fuel)"
-                    f"{lock_note}"
+                    f"{max_note}{lock_note}"
                 ),
                 inline=False,
             )

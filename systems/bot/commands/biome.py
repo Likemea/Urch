@@ -10,6 +10,7 @@ from systems.game.biomes import (
     get_active_biome,
     get_next_biome_timestamp,
 )
+from systems.game.events import is_christmas_event
 
 
 def _format_duration(seconds: int) -> str:
@@ -132,7 +133,13 @@ class BiomeBrowserView(discord.ui.View):
                     value=f"⏳ In **{wait_str}**",
                     inline=False,
                 )
-                embed.set_footer(text="Biomes rotate automatically")
+                embed.set_footer(
+                    text=(
+                        "🎄 Christmas Event: biome cooldowns halved"
+                        if is_christmas_event(now)
+                        else "Biomes rotate automatically"
+                    )
+                )
                 return embed
         else:
             key = self.biome_keys[self.page]

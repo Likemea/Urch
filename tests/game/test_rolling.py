@@ -88,7 +88,10 @@ async def test_roll_rarities_weights_decay_and_common_floor(fresh_db):
         captured["weights"] = list(weights)
         return orig_choices(population, weights=weights, k=k)
 
-    with patch("systems.game.utils.random.choices", side_effect=spy_choices):
+    with (
+        patch("systems.game.utils.is_christmas_event", return_value=True),
+        patch("systems.game.utils.random.choices", side_effect=spy_choices),
+    ):
         await roll_rarities("u_luck_test", count=1, provided_luck=1.0)
         assert captured["weights"] == list(utils.RARITY_BASE_PROBS)
 

@@ -374,3 +374,100 @@ async def test_industrial_commands_and_owner_rejection(fresh_db, monkeypatch):
     assert eff["exp_bonus"] == pytest.approx(16.0)
     assert eff["autoroll_tank_seconds"] == 24 * 3600
     assert eff["pit_yield_mult"] == pytest.approx(2.0)
+
+
+def test_max_batch_and_load_calculators():
+    from systems.game.industry import (
+        calc_max_autoroll_load,
+        calc_max_forge_qty,
+        calc_max_refinery_qty,
+    )
+    from systems.game.utils import RARITY_ID_TO_NAME
+
+    # cast_iron_recipe: 2x steel + 1x coal, base_time=180s (3 T1 fuel per batch)
+    user = {
+        "inventory": {RARITY_ID_TO_NAME["steel"]: 10, RARITY_ID_TO_NAME["coal"]: 10},
+        "currencies": {"ref_fuel_t1": 7, "ref_fuel_t2": 4},
+    }
+    # 7 T1 fuel -> floor(7 / 3) = 2 batches (6 fuel), 3rd batch needs 9 fuel
+    assert calc_max_refinery_qty("cast_iron_recipe", 1, user) == 2
+    # With T2 fuel (2x speed = 90s/batch): 4 fuel covers 240s -> 2 batches (180s = 3 fuel), 3 batches = 270s (5 fuel)
+    assert calc_max_refinery_qty("cast_iron_recipe", 2, user) == 2
+
+    # forge_fuel_t2: 4x ref_fuel_t1 + 2x coal + 1x charge
+    forge_user = {
+        "inventory": {RARITY_ID_TO_NAME["coal"]: 10, RARITY_ID_TO_NAME["charge"]: 3},
+        "currencies": {"ref_fuel_t1": 9},
+    }
+    assert calc_max_forge_qty("forge_fuel_t2", forge_user) == 2
+
+    # Autoroll load calculator handles float-drift epsilon and mismatched fuel types
+    ar_user = {
+        "currencies": {"cfuel_mk1": 10, "cfuel_mk2": 5},
+        "autoroll_fuel_type": "cfuel_mk1",
+        "autoroll_fuel_seconds": 1200.0000001,
+    }
+    assert calc_max_autoroll_load("cfuel_mk1", ar_user, tank_cap=3600.0) == 4
+    assert calc_max_autoroll_load("cfuel_mk2", ar_user, tank_cap=3600.0) == 0
+
+
+@pytest.mark.asyncio
+async def test_cfuel_mk6_reenrich_and_v161_ui_behaviors(fresh_db, monkeypatch):
+    import time
+
+    from systems.bot.commands.autoroll import AutorollView
+    from systems.bot.commands.forge import ForgeView
+    from systems.bot.commands.refinery import RefineryView
+    from systems.game.industry import start_refinery_job
+    from systems.game.utils import RARITY_ID_TO_NAME
+
+    monkeypatch.setattr(utils, "db", fresh_db)
+    monkeypatch.setattr(industry, "db", fresh_db)
+
+    uid = "v161_user"
+    await fresh_db.ensure_user(uid)
+    user = await fresh_db.get_user_data(uid)
+    user["upgrades"]["industry"] = {"refinery_tier": 7, "forge_tier": 1}
+    user["currencies"].update(
+        {"clovers": 200, "cfuel_mk6_depleted": 10, "ref_fuel_t7": 20, "cfuel_mk1": 5}
+    )
+    user["inventory"][RARITY_ID_TO_NAME["radium"]] = 5
+    await fresh_db.save_user_data(uid, user)
+
+    now_ts = time.time()
+    ok, msg = await start_refinery_job(uid, "cfuel_mk6_reenrich", qty=1, fuel_tier=7, now=now_ts)
+    assert ok, msg
+    jobs = await fresh_db.get_industrial_jobs(uid, machine="refinery")
+    assert len(jobs) == 1
+
+    # Running job renders live Discord relative timestamp and enables Cancel
+    ref_view = RefineryView(uid, await fresh_db.get_user_data(uid), jobs, refinery_tier=7)
+    embed = await ref_view.format_embed()
+    assert f"<t:{int(jobs[0]['ends_at'])}:R>" in embed.fields[0].value
+    cancel_btn = next(c for c in ref_view.children if getattr(c, "label", "") == "🛑 Cancel")
+    assert not cancel_btn.disabled
+
+    # Once job is finished, Cancel is disabled on both RefineryView and ForgeView
+    done_job = dict(jobs[0], ends_at=1.0)
+    done_ref_view = RefineryView(
+        uid, await fresh_db.get_user_data(uid), [done_job], refinery_tier=7
+    )
+    done_cancel_btn = next(
+        c for c in done_ref_view.children if getattr(c, "label", "") == "🛑 Cancel"
+    )
+    assert done_cancel_btn.disabled
+
+    done_forge_view = ForgeView(
+        uid,
+        await fresh_db.get_user_data(uid),
+        [dict(done_job, machine="forge", recipe_id="forge_fuel_t2")],
+        forge_tier=1,
+    )
+    forge_cancel_btn = next(
+        c for c in done_forge_view.children if getattr(c, "label", "") == "🛑 Cancel"
+    )
+    assert forge_cancel_btn.disabled
+
+    # AutorollView has bounded timeout (no unbounded memory leak)
+    ar_view = AutorollView(uid, MagicMock(), user_data=await fresh_db.get_user_data(uid))
+    assert ar_view.timeout == 240

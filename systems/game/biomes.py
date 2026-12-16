@@ -4,6 +4,7 @@ import time
 from typing import Dict, Any, List, Optional
 import discord
 
+from systems.game.events import get_event_biome_cooldown_multiplier, is_christmas_event
 from systems.game.raritylist import RARITIES
 
 RARITY_ID_TO_NAME = {r[2]: r[0] for r in RARITIES}
@@ -237,11 +238,38 @@ BIOMES: Dict[str, Dict[str, Any]] = {
             "know_it_all",
         ],
     },
+    "christmas": {
+        "name": "Christmas",
+        "emoji": "🎄",
+        "description": "Merry Christmas 🎄🎅",
+        "color": 0xC41E3A,
+        "event_only": "christmas",
+        "rarities": [
+            "gingerbread",
+            "jingle_bells",
+            "sleigh_ride",
+            "north_star",
+            "santa_claus",
+        ],
+    },
 }
 
 
+def get_biome_cooldown_bounds(now: Optional[float] = None) -> tuple[int, int]:
+    mult = get_event_biome_cooldown_multiplier(now)
+    return (
+        max(1, int(round(BIOME_COOLDOWN_MIN * mult))),
+        max(1, int(round(BIOME_COOLDOWN_MAX * mult))),
+    )
+
+
+def _random_cooldown_seconds(now: Optional[float] = None) -> int:
+    lo, hi = get_biome_cooldown_bounds(now)
+    return random.randint(lo, hi)
+
+
 _current_biome: Optional[Dict[str, Any]] = None
-_next_biome_timestamp: float = time.time() + random.randint(BIOME_COOLDOWN_MIN, BIOME_COOLDOWN_MAX)
+_next_biome_timestamp: float = time.time() + _random_cooldown_seconds()
 
 
 def get_active_biome(now: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -255,9 +283,7 @@ def get_active_biome(now: Optional[float] = None) -> Optional[Dict[str, Any]]:
     if _current_biome is not None:
         if now >= _current_biome["ends_at"]:
             if _next_biome_timestamp <= _current_biome["ends_at"]:
-                _next_biome_timestamp = _current_biome["ends_at"] + random.randint(
-                    BIOME_COOLDOWN_MIN, BIOME_COOLDOWN_MAX
-                )
+                _next_biome_timestamp = _current_biome["ends_at"] + _random_cooldown_seconds(now)
             _current_biome = None
             return None
         return _current_biome
@@ -296,7 +322,12 @@ def trigger_biome(
         now = time.time()
 
     if not biome_id or biome_id not in BIOMES:
-        biome_id = random.choice(list(BIOMES.keys()))
+        pool = [
+            bid
+            for bid, bdef in BIOMES.items()
+            if bdef.get("event_only") != "christmas" or is_christmas_event(now)
+        ]
+        biome_id = random.choice(pool or list(BIOMES.keys()))
 
     defn = BIOMES[biome_id]
 
@@ -327,9 +358,7 @@ def trigger_biome(
         "rarity_names": boosted_names,
     }
 
-    _next_biome_timestamp = _current_biome["ends_at"] + random.randint(
-        BIOME_COOLDOWN_MIN, BIOME_COOLDOWN_MAX
-    )
+    _next_biome_timestamp = _current_biome["ends_at"] + _random_cooldown_seconds(now)
     return _current_biome
 
 

@@ -169,7 +169,7 @@ ITEM_DATA: dict[str, dict[str, str]] = {
     },
     "cfuel_mk6_depleted": {
         "name": "⚫ Depleted Clover Fuel Mk. VI",
-        "description": "Spent high-grade clover fuel.",
+        "description": "Re-enrichable into Clover Fuel Mk. VI at Refinery T7.",
         "category": "depleted_fuel",
     },
     # Compounds (T1 - T7)
@@ -351,6 +351,15 @@ REFINERY_RECIPES: dict[str, dict[str, Any]] = {
         "base_time": 360,
         "min_fuel_tier": 6,
         "refinery_tier": 6,
+    },
+    "cfuel_mk6_reenrich": {
+        "name": "Re-enrich Mk. VI",
+        "tab": "autoroll_fuel",
+        "input": {"clovers": 80, "cfuel_mk6_depleted": 5, "radium": 1},
+        "output": {"cfuel_mk6": 5},
+        "base_time": 240,
+        "min_fuel_tier": 7,
+        "refinery_tier": 7,
     },
     # ── Compounds (T1 - T7) ──
     "cast_iron_recipe": {

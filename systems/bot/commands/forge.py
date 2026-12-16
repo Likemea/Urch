@@ -11,6 +11,7 @@ from systems.core.database import db
 from systems.game.industry import (
     calc_forge_batch,
     calc_job_progress,
+    calc_max_forge_qty,
     cancel_industrial_job,
     claim_all_ready_jobs,
     format_duration,
@@ -28,7 +29,7 @@ from systems.game.utils import ensure_user, get_item_count, get_upgrade_effect
 class ForgeQtyModal(discord.ui.Modal, title="Start Forging Fuel"):
     amount = discord.ui.TextInput(
         label="Batch quantity",
-        placeholder="e.g. 1, 5, 20",
+        placeholder="e.g. 1, 5, max",
         default="1",
         required=True,
         max_length=8,
@@ -43,15 +44,23 @@ class ForgeQtyModal(discord.ui.Modal, title="Start Forging Fuel"):
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
 
         raw = str(self.amount.value).replace(",", "").strip()
-        try:
-            qty = int(raw)
-        except ValueError:
-            qty = 0
+        if raw.lower() in {"max", "all"}:
+            user = await ensure_user(self.forge_view.user_id)
+            qty = calc_max_forge_qty(self.forge_view.selected_recipe, user)
+            if qty <= 0:
+                return await interaction.response.send_message(
+                    "Not enough materials.", ephemeral=True
+                )
+        else:
+            try:
+                qty = int(raw)
+            except ValueError:
+                qty = 0
 
-        if qty <= 0:
-            return await interaction.response.send_message(
-                "Enter a whole number greater than 0.", ephemeral=True
-            )
+            if qty <= 0:
+                return await interaction.response.send_message(
+                    "Enter a whole number greater than 0, or `max`.", ephemeral=True
+                )
 
         ok, msg = await start_forge_job(
             self.forge_view.user_id,
@@ -132,8 +141,10 @@ class ForgeView(discord.ui.View):
         max_slots = get_forge_slots(self.forge_tier)
         has_free_slot = len(self.jobs) < max_slots
         has_ready = any(calc_job_progress(j, now=now)["is_done"] for j in self.jobs)
+        has_running = any(not calc_job_progress(j, now=now)["is_done"] for j in self.jobs)
         recipe = FORGE_RECIPES[self.selected_recipe]
         locked = self.forge_tier < int(recipe["min_forge_tier"])
+        max_qty = calc_max_forge_qty(self.selected_recipe, self.user_data)
 
         forge_btn = discord.ui.Button(
             label="🔥 Forge",
@@ -143,6 +154,15 @@ class ForgeView(discord.ui.View):
         )
         forge_btn.callback = self.on_start
         self.add_item(forge_btn)
+
+        max_btn = discord.ui.Button(
+            label="⚡ Max",
+            style=discord.ButtonStyle.primary,
+            disabled=(locked or not has_free_slot or max_qty < 1),
+            row=1,
+        )
+        max_btn.callback = self.on_start_max
+        self.add_item(max_btn)
 
         claim_btn = discord.ui.Button(
             label="✅ Claim",
@@ -156,7 +176,7 @@ class ForgeView(discord.ui.View):
         cancel_btn = discord.ui.Button(
             label="🛑 Cancel",
             style=discord.ButtonStyle.danger,
-            disabled=not bool(self.jobs),
+            disabled=not has_running,
             row=1,
         )
         cancel_btn.callback = self.on_cancel
@@ -170,6 +190,20 @@ class ForgeView(discord.ui.View):
         if str(interaction.user.id) != self.user_id:
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
         await interaction.response.send_modal(ForgeQtyModal(self))
+
+    async def on_start_max(self, interaction: discord.Interaction):
+        if str(interaction.user.id) != self.user_id:
+            return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
+        await self.refresh_state()
+        qty = calc_max_forge_qty(self.selected_recipe, self.user_data)
+        if qty < 1:
+            self.status_banner = "❌ Not enough materials."
+        else:
+            ok, msg = await start_forge_job(self.user_id, self.selected_recipe, qty)
+            await self.refresh_state()
+            self.status_banner = ("✅ " if ok else "❌ ") + msg
+        self.rebuild_components()
+        await interaction.response.edit_message(embed=await self.format_embed(), view=self)
 
     async def on_claim(self, interaction: discord.Interaction):
         if str(interaction.user.id) != self.user_id:
@@ -190,9 +224,13 @@ class ForgeView(discord.ui.View):
         if str(interaction.user.id) != self.user_id:
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
         await self.refresh_state()
-        if not self.jobs:
-            return await interaction.response.send_message("No active job.", ephemeral=True)
-        ok, msg, _, _ = await cancel_industrial_job(self.user_id, self.jobs[0]["id"])
+        now = time.time()
+        running = [j for j in self.jobs if not calc_job_progress(j, now=now)["is_done"]]
+        if not running:
+            return await interaction.response.send_message(
+                "No running job to cancel.", ephemeral=True
+            )
+        ok, msg, _, _ = await cancel_industrial_job(self.user_id, running[0]["id"])
         await self.refresh_state()
         self.status_banner = ("🛑 " if ok else "❌ ") + msg
         self.rebuild_components()
@@ -220,7 +258,7 @@ class ForgeView(discord.ui.View):
                 status = f"{job['qty']:,}x {r_name} — ✅ **Ready**"
             else:
                 status = (
-                    f"{job['qty']:,}x {r_name} — `{format_duration(prog['remaining'])}` left "
+                    f"{job['qty']:,}x {r_name} — <t:{int(job['ends_at'])}:R> "
                     f"({prog['completed_units']}/{job['qty']})"
                 )
         else:
@@ -248,9 +286,11 @@ class ForgeView(discord.ui.View):
                 f"`{format_duration(batch['unit_seconds'])}` per batch (+{bonus_pct}% speed)"
             )
 
+        max_qty = calc_max_forge_qty(self.selected_recipe, self.user_data)
+        max_note = f"\n**Max:** {max_qty:,}" if not locked else ""
         embed.add_field(
             name=recipe["name"],
-            value=f"**Output:** {', '.join(out_lines)}\n**Time:** {time_line}",
+            value=f"**Output:** {', '.join(out_lines)}\n**Time:** {time_line}{max_note}",
             inline=False,
         )
         embed.add_field(name="Cost", value="\n".join(in_lines), inline=False)

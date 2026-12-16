@@ -6,6 +6,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from systems.game.industry import (
+    calc_max_autoroll_load,
     drain_autoroll_fuel,
     format_duration,
     load_autoroll_fuel,
@@ -26,7 +27,7 @@ def _render_tank_bar(current: float, capacity: float, width: int = 10) -> str:
 class LoadFuelModal(discord.ui.Modal, title="Load Clover Fuel"):
     amount = discord.ui.TextInput(
         label="Units to load",
-        placeholder="e.g. 1, 6, 12",
+        placeholder="e.g. 1, 6, max",
         default="1",
         required=True,
         max_length=8,
@@ -41,15 +42,25 @@ class LoadFuelModal(discord.ui.Modal, title="Load Clover Fuel"):
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
 
         raw = str(self.amount.value).replace(",", "").strip()
-        try:
-            qty = int(raw)
-        except ValueError:
-            qty = 0
+        if raw.lower() in {"max", "all"}:
+            user = await ensure_user(self.ar_view.user_id)
+            bonuses = await get_upgrade_effect(self.ar_view.user_id, user_obj=user)
+            tank_cap = float(bonuses.get("autoroll_tank_seconds", get_autoroll_tank_seconds(0)))
+            qty = calc_max_autoroll_load(self.ar_view.selected_fuel, user, tank_cap)
+            if qty <= 0:
+                return await interaction.response.send_message(
+                    "Cannot load any more of that fuel.", ephemeral=True
+                )
+        else:
+            try:
+                qty = int(raw)
+            except ValueError:
+                qty = 0
 
-        if qty <= 0:
-            return await interaction.response.send_message(
-                "Enter a whole number greater than 0.", ephemeral=True
-            )
+            if qty <= 0:
+                return await interaction.response.send_message(
+                    "Enter a whole number greater than 0, or `max`.", ephemeral=True
+                )
 
         ok, msg = await load_autoroll_fuel(self.ar_view.user_id, self.ar_view.selected_fuel, qty)
         self.ar_view.status_banner = ("⛽ " if ok else "❌ ") + msg
@@ -94,11 +105,20 @@ class AutorollFuelSelect(discord.ui.Select):
 
 
 class AutorollView(discord.ui.View):
-    def __init__(self, user_id: str, bot, user_data: dict | None = None):
-        super().__init__(timeout=None)
+    def __init__(
+        self,
+        user_id: str,
+        bot,
+        user_data: dict | None = None,
+        tank_cap: float | None = None,
+    ):
+        super().__init__(timeout=240)
         self.user_id = str(user_id)
         self.bot = bot
         self.selected_fuel = "cfuel_mk1"
+        self.tank_cap = (
+            float(tank_cap) if tank_cap is not None else float(get_autoroll_tank_seconds(0))
+        )
         self.status_banner: str | None = None
         if user_data and user_data.get("autoroll_fuel_type") in CLOVER_FUEL_SPECS:
             self.selected_fuel = user_data["autoroll_fuel_type"]
@@ -109,6 +129,7 @@ class AutorollView(discord.ui.View):
         currencies = user_data.get("currencies") or {}
         active = bool(user_data.get("autoroll_active", 0))
         fuel_secs = float(user_data.get("autoroll_fuel_seconds") or 0.0)
+        max_load = calc_max_autoroll_load(self.selected_fuel, user_data, self.tank_cap)
 
         self.add_item(AutorollFuelSelect(self, currencies))
 
@@ -123,6 +144,15 @@ class AutorollView(discord.ui.View):
         load_btn = discord.ui.Button(label="⛽ Load", style=discord.ButtonStyle.primary, row=1)
         load_btn.callback = self.on_load
         self.add_item(load_btn)
+
+        fill_btn = discord.ui.Button(
+            label="⚡ Fill",
+            style=discord.ButtonStyle.primary,
+            disabled=(max_load < 1),
+            row=1,
+        )
+        fill_btn.callback = self.on_fill
+        self.add_item(fill_btn)
 
         drain_btn = discord.ui.Button(
             label="🪣 Drain",
@@ -139,9 +169,14 @@ class AutorollView(discord.ui.View):
 
     async def refresh_and_embed(self) -> discord.Embed:
         user_data = await ensure_user(self.user_id)
+        bonuses = await get_upgrade_effect(self.user_id, user_obj=user_data)
+        self.tank_cap = float(bonuses.get("autoroll_tank_seconds", get_autoroll_tank_seconds(0)))
         self._rebuild(user_data)
         return await create_autoroll_embed(
-            self.user_id, user_data=user_data, status_banner=self.status_banner
+            self.user_id,
+            user_data=user_data,
+            status_banner=self.status_banner,
+            selected_fuel=self.selected_fuel,
         )
 
     async def on_toggle(self, interaction: discord.Interaction):
@@ -171,6 +206,21 @@ class AutorollView(discord.ui.View):
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
         await interaction.response.send_modal(LoadFuelModal(self))
 
+    async def on_fill(self, interaction: discord.Interaction):
+        if str(interaction.user.id) != self.user_id:
+            return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
+        user_data = await ensure_user(self.user_id)
+        bonuses = await get_upgrade_effect(self.user_id, user_obj=user_data)
+        self.tank_cap = float(bonuses.get("autoroll_tank_seconds", get_autoroll_tank_seconds(0)))
+        qty = calc_max_autoroll_load(self.selected_fuel, user_data, self.tank_cap)
+        if qty < 1:
+            self.status_banner = "❌ Cannot load any more of that fuel."
+        else:
+            ok, msg = await load_autoroll_fuel(self.user_id, self.selected_fuel, qty)
+            self.status_banner = ("⛽ " if ok else "❌ ") + msg
+        embed = await self.refresh_and_embed()
+        await interaction.response.edit_message(embed=embed, view=self)
+
     async def on_drain(self, interaction: discord.Interaction):
         if str(interaction.user.id) != self.user_id:
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
@@ -191,6 +241,7 @@ async def create_autoroll_embed(
     user_id: str,
     user_data: dict | None = None,
     status_banner: str | None = None,
+    selected_fuel: str | None = None,
 ) -> discord.Embed:
     if user_data is None:
         user_data = await db.get_user_data(user_id) or {}
@@ -223,6 +274,11 @@ async def create_autoroll_embed(
         )
     else:
         tank_val = f"`{bar}` **0s** / {format_duration(tank_cap)}"
+
+    sel_id = selected_fuel or (fuel_type if fuel_type in CLOVER_FUEL_SPECS else "cfuel_mk1")
+    max_load = calc_max_autoroll_load(sel_id, user_data, tank_cap)
+    sel_short = CLOVER_FUEL_SPECS.get(sel_id, {}).get("short", sel_id)
+    tank_val += f"\nMax loadable ({sel_short}): **{max_load:,}**"
 
     embed.add_field(name="⛽ Fuel Tank", value=tank_val, inline=False)
     embed.add_field(name="Total Rolls", value=f"{user_data.get('roll_count', 0):,}", inline=True)
@@ -262,8 +318,12 @@ class AutorollCommand(commands.Cog):
             )
             return
 
-        embed = await create_autoroll_embed(user_id, user_data=user_data)
-        view = AutorollView(user_id, self.bot, user_data=user_data)
+        bonuses = await get_upgrade_effect(user_id, user_obj=user_data)
+        tank_cap = float(bonuses.get("autoroll_tank_seconds", get_autoroll_tank_seconds(0)))
+        view = AutorollView(user_id, self.bot, user_data=user_data, tank_cap=tank_cap)
+        embed = await create_autoroll_embed(
+            user_id, user_data=user_data, selected_fuel=view.selected_fuel
+        )
         await interaction.response.send_message(embed=embed, view=view)
 
 

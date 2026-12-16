@@ -25,7 +25,7 @@ class InventoryView(discord.ui.View):
         page_items = self.items[start:end]
 
         embed = discord.Embed(
-            title=f"🎒 Inventory (Page {self.page + 1}/{self.total_pages})",
+            title="🎒 Inventory",
             color=discord.Color.blurple(),
         )
         if page_items:
@@ -37,7 +37,7 @@ class InventoryView(discord.ui.View):
             embed.description = "Empty"
 
         total_items = sum(count for _, count in self.items)
-        footer_parts = [f"Total items: {total_items}"]
+        footer_parts = [f"Page {self.page + 1}/{self.total_pages}", f"Total items: {total_items:,}"]
         if self.potion_summary:
             footer_parts.append(f"Potions: {', '.join(self.potion_summary)}")
         embed.set_footer(text=" • ".join(footer_parts))

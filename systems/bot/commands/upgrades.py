@@ -3,7 +3,11 @@ from discord import app_commands
 from discord.ext import commands
 
 from systems.game.refineryrecipes import get_item_display_name
-from systems.game.upgrades import UPGRADE_CATEGORIES
+from systems.game.upgrades import (
+    UPGRADE_CATEGORIES,
+    get_autoroll_tank_seconds,
+    get_refinery_slots,
+)
 from systems.game.utils import (
     consume_requirements,
     ensure_user,
@@ -15,6 +19,31 @@ from systems.game.utils import (
 )
 
 
+def _format_industry_tier(key: str, tier: int) -> str:
+    if key == "refinery_tier":
+        if tier < 1:
+            return "Locked"
+        slots = get_refinery_slots(tier)
+        return f"T{tier} • {slots} slot{'s' if slots != 1 else ''}"
+    if key == "forge_tier":
+        if tier < 1:
+            return "Locked"
+        return f"T{tier} • Max Fuel T{tier + 1}"
+    if key == "fuel_extractor":
+        chance = 15 + (5 * tier)
+        yld = 1 + (1 if tier >= 5 else 0) + (1 if tier >= 10 else 0)
+        return f"{chance}% chance • {yld}x Crude Oil"
+    if key == "clover_harvester":
+        return f"{1.0 + (0.5 * tier):.1f}x manual Clovers"
+    if key == "autoroll_tank":
+        return f"{get_autoroll_tank_seconds(tier) // 3600}h capacity"
+    if key == "industrial_luck":
+        return f"{format_number(2.0**tier)}x Luck"
+    if key == "pit_smelter":
+        return f"{1.0 + (0.25 * tier):.2f}x Pit Luck"
+    return f"Tier {tier}"
+
+
 class UpgradeView(discord.ui.View):
     def __init__(self, user_id: str):
         super().__init__(timeout=180)
@@ -23,7 +52,6 @@ class UpgradeView(discord.ui.View):
         self.page = 0  # index of current upgrade within category
         self.update_buttons()
 
-    # category switchers
     @discord.ui.button(label="🍀", style=discord.ButtonStyle.primary, row=0)
     async def show_luck(self, interaction: discord.Interaction, button: discord.ui.Button):
         if str(interaction.user.id) != self.user_id:
@@ -48,7 +76,7 @@ class UpgradeView(discord.ui.View):
             return await interaction.response.send_message("This isn't your menu.", ephemeral=True)
 
         user = await ensure_user(self.user_id)
-        base_luck = user.get("luck_multi", 1.0)  # Safe get
+        base_luck = user.get("luck_multi", 1.0)
 
         bonuses = await get_upgrade_effect(self.user_id, user_obj=user)
         luck = base_luck + bonuses["luck_bonus"]
@@ -96,7 +124,6 @@ class UpgradeView(discord.ui.View):
             self.update_buttons()
             await interaction.response.edit_message(embed=await self.format_page(), view=self)
 
-    # upgrade purchase button
     @discord.ui.button(label="⬆️ Upgrade", style=discord.ButtonStyle.success, row=2)
     async def upgrade(self, interaction: discord.Interaction, button: discord.ui.Button):
         if str(interaction.user.id) != self.user_id:
@@ -296,8 +323,8 @@ class UpgradeView(discord.ui.View):
             embed.add_field(name="Tier", value=str(current_tier), inline=True)
         elif self.category == "clover":
             user = await ensure_user(self.user_id)
-            clover_count = (user.get("currencies") or {}).get("clovers", 0)
-            embed.add_field(name="☘ You have", value=f"**{clover_count}**\nClovers", inline=True)
+            clover_count = int((user.get("currencies") or {}).get("clovers", 0))
+            embed.add_field(name="☘ You have", value=f"**{clover_count:,}**\nClovers", inline=True)
             embed.add_field(name="\u200b", value="\u200b", inline=True)
             embed.add_field(name="Tier", value=str(current_tier), inline=True)
         else:
@@ -324,6 +351,13 @@ class UpgradeView(discord.ui.View):
                 nxt_mult = get_pit_luck_multiplier(next_tier)
                 stats_val += f"\nNext Tier Multiplier: **{format_number(nxt_mult)}x**"
             embed.add_field(name="🕳️ Pit Luck Stats", value=stats_val, inline=False)
+        elif self.category == "industry":
+            cur_eff = _format_industry_tier(key, current_tier)
+            max_t = int(upgrade_def.get("max_tier", 0))
+            eff_lines = [f"Current: **{cur_eff}**"]
+            if next_tier <= max_t:
+                eff_lines.append(f"Next: **{_format_industry_tier(key, next_tier)}**")
+            embed.add_field(name="Effect", value="\n".join(eff_lines), inline=False)
 
         if reqs:
             lines = []

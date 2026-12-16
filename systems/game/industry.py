@@ -24,9 +24,11 @@ from systems.game.utils import (
     ensure_user,
     get_upgrade_effect,
     has_requirements,
+    resolve_item_key,
 )
 
 AUTOROLL_TICK_SECONDS = 10.0
+MAX_BATCH_QTY = 10000
 
 
 def format_duration(seconds: float) -> str:
@@ -101,6 +103,92 @@ def calc_forge_batch(recipe_id: str, qty: int, forge_tier: int) -> dict[str, Any
         "inputs": inputs,
         "outputs": outputs,
     }
+
+
+def _user_item_count(user: dict[str, Any], item_key: str) -> int:
+    db_key, category = resolve_item_key(item_key)
+    bucket = user.get("currencies") if category == "currency" else user.get("inventory")
+    return int((bucket or {}).get(db_key, 0))
+
+
+def calc_max_refinery_qty(
+    recipe_id: str,
+    fuel_tier: int,
+    user: dict[str, Any],
+    max_cap: int = MAX_BATCH_QTY,
+) -> int:
+    """Computes the maximum affordable batch count for a refinery recipe (materials + fuel)."""
+    recipe = REFINERY_RECIPES.get(recipe_id)
+    if not recipe or fuel_tier not in REFINERY_FUEL_TIERS:
+        return 0
+    min_fuel = int(recipe["min_fuel_tier"])
+    if fuel_tier < min_fuel:
+        return 0
+
+    fuel_id = REFINERY_FUEL_TIERS[fuel_tier]["id"]
+    speed_mult = float(2 ** (fuel_tier - min_fuel))
+    unit_seconds = float(recipe["base_time"]) / speed_mult
+
+    mat_cap = max_cap
+    for item_key, per_unit in recipe["input"].items():
+        if per_unit > 0:
+            mat_cap = min(mat_cap, _user_item_count(user, item_key) // int(per_unit))
+    if mat_cap <= 0:
+        return 0
+
+    fuel_owned = _user_item_count(user, fuel_id)
+    if fuel_owned < 1:
+        return 0
+
+    # Binary search handles nonlinear ceil(unit_seconds * qty / 60) and recipes that also consume fuel_id.
+    fuel_as_input = int(recipe["input"].get(fuel_id, 0))
+    lo, hi = 0, mat_cap
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        fuel_needed = max(1, int(math.ceil((unit_seconds * mid) / 60.0))) + (fuel_as_input * mid)
+        if fuel_needed <= fuel_owned:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def calc_max_forge_qty(
+    recipe_id: str,
+    user: dict[str, Any],
+    max_cap: int = MAX_BATCH_QTY,
+) -> int:
+    """Computes the maximum affordable batch count for a forge recipe."""
+    recipe = FORGE_RECIPES.get(recipe_id)
+    if not recipe:
+        return 0
+    limit = max_cap
+    for item_key, per_unit in recipe["input"].items():
+        if per_unit > 0:
+            limit = min(limit, _user_item_count(user, item_key) // int(per_unit))
+    return max(0, limit)
+
+
+def calc_max_autoroll_load(
+    fuel_id: str,
+    user: dict[str, Any],
+    tank_cap: float,
+) -> int:
+    """Computes how many units of `fuel_id` can currently be loaded into the autoroll tank."""
+    spec = CLOVER_FUEL_SPECS.get(fuel_id)
+    if not spec:
+        return 0
+    current_type = user.get("autoroll_fuel_type")
+    current_secs = float(user.get("autoroll_fuel_seconds") or 0.0)
+    if current_secs > 0 and current_type and current_type != fuel_id:
+        return 0
+    unit_secs = float(spec["duration_seconds"])
+    room_secs = max(0.0, float(tank_cap) - current_secs)
+    max_fit = int((room_secs + 1e-6) // unit_secs)
+    if max_fit < 1:
+        return 0
+    owned = _user_item_count(user, fuel_id)
+    return min(owned, max_fit)
 
 
 def calc_job_progress(job: dict[str, Any], now: float | None = None) -> dict[str, Any]:
@@ -448,7 +536,7 @@ async def load_autoroll_fuel(user_id: str, fuel_id: str, amount: int) -> tuple[b
 
         unit_secs = float(spec["duration_seconds"])
         room_secs = max(0.0, tank_cap - current_secs)
-        max_fit = int(room_secs // unit_secs)
+        max_fit = int((room_secs + 1e-6) // unit_secs)
         if max_fit < 1:
             return (
                 False,

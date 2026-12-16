@@ -6,6 +6,11 @@ from collections import Counter
 from systems.core.database import db
 from datetime import datetime
 from systems.game.upgrades import get_upgrade_effect as calc_upgrade_effect
+from systems.game.events import (
+    CHRISTMAS_RARITY_IDS,
+    get_event_luck_multiplier,
+    is_christmas_event,
+)
 from systems.game.raritylist import RARITIES
 import discord
 from systems.ai.providers import MODELS as MODEL_LIST
@@ -23,6 +28,9 @@ RARITY_RANKS = [idx / max(1, TOTAL_RARITIES - 1) for idx in range(TOTAL_RARITIES
 RARITY_INDEX_MAP = {r[0]: idx for idx, r in enumerate(RARITIES)}
 RARITY_WEIGHT_MAP = {r[0]: r[1] for r in RARITIES}
 RARITY_ONE_IN_MAP = {r[0]: (TOTAL_BASE_PROB / r[1]) for r in RARITIES if r[1] > 0}
+CHRISTMAS_RARITY_NAMES = frozenset(
+    RARITY_ID_TO_NAME[rid] for rid in CHRISTMAS_RARITY_IDS if rid in RARITY_ID_TO_NAME
+)
 
 _WEBHOOK_CACHE: Dict[int, discord.Webhook] = {}
 
@@ -386,7 +394,11 @@ async def roll_rarities(user_id: str, count: int = 1, provided_luck: float = Non
         else:
             base_luck = float(user.get("luck_multi", 1.0))
             bonuses = await get_upgrade_effect(str(user_id), user_obj=user)
-            luck = (base_luck + bonuses["luck_bonus"]) * bonuses["exp_bonus"]
+            luck = (
+                (base_luck + bonuses["luck_bonus"])
+                * bonuses["exp_bonus"]
+                * get_event_luck_multiplier()
+            )
 
     luck = max(1.0, float(luck or 1.0))
 
@@ -404,6 +416,7 @@ async def roll_rarities(user_id: str, count: int = 1, provided_luck: float = Non
         if weights[0] < min_common_weight:
             weights[0] = min_common_weight
 
+    active_biome = None
     try:
         from systems.game.biomes import get_active_biome
 
@@ -418,6 +431,11 @@ async def roll_rarities(user_id: str, count: int = 1, provided_luck: float = Non
                 ]
     except Exception as e:
         print(f"Error applying biome weight boost: {e}")
+
+    if not is_christmas_event() and (not active_biome or active_biome.get("id") != "christmas"):
+        weights = [
+            0.0 if name in CHRISTMAS_RARITY_NAMES else w for name, w in zip(RARITY_NAMES, weights)
+        ]
 
     return random.choices(RARITY_NAMES, weights=weights, k=count)
 
@@ -459,7 +477,9 @@ async def process_autorolls(user_ids: List[str]):
                 total_luck = (base_luck + bonuses["luck_bonus"]) * bonuses["exp_bonus"]
 
             buff_data = await evaluate_active_buffs(user_id, context="autoroll", user_obj=user)
-            total_luck *= buff_data["luck_mult"] * fuel_tick["luck_mult"]
+            total_luck *= (
+                buff_data["luck_mult"] * fuel_tick["luck_mult"] * get_event_luck_multiplier()
+            )
 
             total_luck = max(1.0, total_luck)
 

@@ -1,22 +1,24 @@
 import asyncio
+from collections import Counter
+
 import discord
 from discord import app_commands
 from discord.ext import commands
-from collections import Counter
 
 from systems.core.database import db
+from systems.game.biomes import format_active_biome_banner
+from systems.game.buffs import apply_dupe_buff, evaluate_active_buffs
+from systems.game.events import get_active_event_banner, get_event_luck_multiplier
+from systems.game.raritylist import RARITIES
 from systems.game.utils import (
     RARITY_INDEX_MAP,
-    roll_rarities,
-    update_user_data,
     ensure_user,
+    format_number,
     get_upgrade_effect,
     log_rare_roll,
-    format_number,
+    roll_rarities,
+    update_user_data,
 )
-from systems.game.raritylist import RARITIES
-from systems.game.buffs import evaluate_active_buffs, apply_dupe_buff
-from systems.game.biomes import format_active_biome_banner
 
 RARITY_ORDER = [r[0] for r in RARITIES]
 RARITY_WEIGHT_MAP = {r[0]: r[1] for r in RARITIES}
@@ -25,6 +27,9 @@ TOTAL_RARITY_WEIGHT = sum(r[1] for r in RARITIES)
 
 def _build_roll_footer(buff_data: dict) -> str:
     parts = []
+    event_banner = get_active_event_banner()
+    if event_banner:
+        parts.append(event_banner)
     if buff_data.get("active_names"):
         parts.append(f"Active Potions: {', '.join(buff_data['active_names'])}")
     biome_banner = format_active_biome_banner()
@@ -67,7 +72,7 @@ class ButtonView(discord.ui.View):
                 luck = (base_luck + bonuses.get("luck_bonus", 0.0)) * bonuses.get("exp_bonus", 1.0)
 
             buff_data = await evaluate_active_buffs(self.user_id, context="manual", user_obj=user)
-            luck *= buff_data["luck_mult"]
+            luck *= buff_data["luck_mult"] * get_event_luck_multiplier()
             luck = max(1.0, float(luck or 0.0))
 
             extra_rolls = bonuses.get("multi_roll", 0) + buff_data["extra_rolls"]
@@ -118,7 +123,7 @@ class ButtonView(discord.ui.View):
 
         new_embed = discord.Embed(title="🎲 Roll Result 🎲", color=discord.Color.blurple())
         new_embed.description = f"**{summary}**"
-        new_embed.add_field(name="Rolls", value=new_roll_count, inline=True)
+        new_embed.add_field(name="Rolls", value=f"{int(new_roll_count):,}", inline=True)
         new_embed.add_field(name="Best Roll", value=new_highscore, inline=True)
         new_embed.add_field(name="Luck", value=format_number(luck), inline=True)
 
@@ -180,7 +185,7 @@ class RollCommand(commands.Cog):
                 luck = (base_luck + bonuses.get("luck_bonus", 0.0)) * bonuses.get("exp_bonus", 1.0)
 
             buff_data = await evaluate_active_buffs(user_id, context="manual", user_obj=user)
-            luck *= buff_data["luck_mult"]
+            luck *= buff_data["luck_mult"] * get_event_luck_multiplier()
             luck = max(1.0, float(luck or 0.0))
 
             extra_rolls = bonuses.get("multi_roll", 0) + buff_data["extra_rolls"]
@@ -229,7 +234,7 @@ class RollCommand(commands.Cog):
 
         embed = discord.Embed(title="🎲 Roll Result 🎲", color=discord.Color.blurple())
         embed.description = f"**{summary}**"
-        embed.add_field(name="Rolls", value=roll_count, inline=True)
+        embed.add_field(name="Rolls", value=f"{int(roll_count):,}", inline=True)
         embed.add_field(name="Best Roll", value=highscore, inline=True)
         embed.add_field(name="Luck", value=format_number(luck), inline=True)
 
