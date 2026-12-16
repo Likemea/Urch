@@ -440,7 +440,7 @@ async def _generate_response_inner(
     if (
         stream
         and not chosen_model.get("tools")
-        and chosen_model.get("provider") in ("pollinations", "pollinations_paid")
+        and chosen_model.get("provider") == "pollinations"
         and message_obj
     ):
         payload = {

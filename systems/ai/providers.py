@@ -334,11 +334,6 @@ PROVIDERS: dict[str, dict[str, Any]] = {
         "decisions_url": "https://gen.pollinations.ai/alpha/decisions",
         "api_key": config.POLLINATIONS_API_KEY,
     },
-    # Isolated key restricted to paid_only Pollinations text models so Quest traffic never spends paid balance.
-    "pollinations_paid": {
-        "url": "https://gen.pollinations.ai/v1/chat/completions",
-        "api_key": getattr(config, "POLLINATIONS_PAID_API_KEY", ""),
-    },
     "google": {
         "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         "api_key": config.GOOGLE_API_KEY,

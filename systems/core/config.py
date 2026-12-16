@@ -36,7 +36,6 @@ APPLICATION_ID = get_env_var("APPLICATION_ID")
 BOT_TOKEN = get_env_var("BOT_TOKEN")
 GROQ_API_KEY = get_env_var("GROQ_API_KEY")
 POLLINATIONS_API_KEY = get_env_var("POLLINATIONS_API_KEY")
-POLLINATIONS_PAID_API_KEY = os.environ.get("POLLINATIONS_PAID_API_KEY", "").strip()
 GOOGLE_API_KEY = get_env_var("GOOGLE_API_KEY")
 
 VERTEX_PROJECT_ID = os.environ.get("VERTEX_PROJECT_ID", "buoyant-sum-483511-p7").strip()

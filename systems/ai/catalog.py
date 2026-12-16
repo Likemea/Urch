@@ -7,7 +7,6 @@ canonical + alias + legacy resolution, and health-aware fallback selection.
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from typing import Any
 
@@ -18,8 +17,6 @@ POLLINATIONS_MODELS_URL = "https://gen.pollinations.ai/models"
 # Budget ceilings (1 Pollen == $1 USD). Strictly FREE and QUEST (paid_only=False) official models.
 MAX_TEXT_COST_PER_M_TOKENS = 7.5
 MAX_TEXT_TOKEN_RATE = MAX_TEXT_COST_PER_M_TOKENS / 1_000_000.0
-MAX_PAID_TEXT_COST_PER_M_TOKENS = 1.0
-MAX_PAID_TEXT_TOKEN_RATE = MAX_PAID_TEXT_COST_PER_M_TOKENS / 1_000_000.0
 MAX_IMAGE_COST_USD = 0.0055
 NON_FLAT_IMAGE_TOKEN_ESTIMATE = 1024.0
 MAX_AUDIO_STT_COST_PER_HOUR = 0.50
@@ -75,20 +72,15 @@ DISCORDBENCH_SCORES: dict[str, float] = {
     "mistral-large-4": 86.8,
     "grok-4.7": 82.9,
     "muse-spark-open": 81.6,
-    "solar-mini-4-5": 81.3,
     "gemini-3.5-flash-lite-vertex": 80.7,
     "deepseek-v4.1-flash-1017": 80.2,
     "nemotron-3-ultra": 80.1,
     "hy4-flash": 79.3,
     "gpt-5.6-luna": 78.5,
     "gemini-3.1-flash-lite": 78.3,
-    "mimo-v2.6-flash": 78.2,
     "glm-5.3-flash": 76.7,
     "grok-4.3": 76.1,
-    "claude-haiku-5.5": 75.4,
     "grok-4.6": 75.4,
-    "mercury-3": 74.8,
-    "qwen4-35b-a3b": 72.4,
     "nemotron-3.5-lightning": 71.7,
     "ling-3.0-flash-vl": 70.8,
     "grok-4.20": 70.8,
@@ -113,17 +105,6 @@ ALLOWED_COMMUNITY_MODELS: frozenset[str] = frozenset(
     {
         "community/YoannDev90/qwen3.7-flash",
         "community/Saauf/laguna-xs-2.1",
-    }
-)
-
-# Curated official paid_only text models (<$1/M tokens) unlocked only when POLLINATIONS_PAID_API_KEY is set.
-ALLOWED_PAID_TEXT_MODELS: frozenset[str] = frozenset(
-    {
-        "anthropic/claude-haiku-5.5",
-        "qwen/qwen4-35b-a3b",
-        "upstage/solar-mini-4-5",
-        "inception/mercury-3",
-        "xiaomi/mimo-v2.6-flash",
     }
 )
 
@@ -166,12 +147,6 @@ PREFERRED_SHORT_KEYS: dict[str, str] = {
     # Curated community QUEST short keys
     "community/YoannDev90/qwen3.7-flash": "qwen3.7-flash",
     "community/Saauf/laguna-xs-2.1": "laguna-xs-2.1",
-    # Curated official paid_only text short keys
-    "anthropic/claude-haiku-5.5": "claude-haiku-5.5",
-    "qwen/qwen4-35b-a3b": "qwen4-35b-a3b",
-    "upstage/solar-mini-4-5": "solar-mini-4-5",
-    "inception/mercury-3": "mercury-3",
-    "xiaomi/mimo-v2.6-flash": "mimo-v2.6-flash",
     # Image short keys
     "openmoss/moss-image": "moss-image",
     "tongyi-mai/z-image-turbo": "zimage",
@@ -1013,36 +988,25 @@ def classify_access_tier(raw: dict[str, Any]) -> str:
     return "quest" if has_nonzero_rate else "free"
 
 
-def _has_paid_pollinations_key() -> bool:
-    return bool(os.environ.get("POLLINATIONS_PAID_API_KEY", "").strip())
-
-
-def is_model_within_budget(raw: dict[str, Any], *, allow_paid_text: bool | None = None) -> bool:
-    """Enforce Urch's FREE+QUEST policy (+ optional allowlisted paid text) and cost ceilings."""
+def is_model_within_budget(raw: dict[str, Any]) -> bool:
+    """Enforce Urch's FREE+QUEST policy (official + allowlisted community) and cost ceilings."""
     name = raw.get("name")
     if name in EXCLUDED_MODELS:
         return False
     if raw.get("community", False) and name not in ALLOWED_COMMUNITY_MODELS:
+        return False
+    if raw.get("paid_only", False):
         return False
 
     category = (raw.get("category") or "").lower()
     if category in EXCLUDED_CATEGORIES:
         return False
 
-    if raw.get("paid_only", False):
-        paid_enabled = _has_paid_pollinations_key() if allow_paid_text is None else allow_paid_text
-        if not paid_enabled or category != "text" or name not in ALLOWED_PAID_TEXT_MODELS:
-            return False
-
     pricing = raw.get("pricing") or {}
 
     if category == "text":
         prompt_rate = _to_float(pricing.get("promptTextTokens"))
         comp_rate = _to_float(pricing.get("completionTextTokens"))
-        if raw.get("paid_only", False):
-            return prompt_rate < MAX_PAID_TEXT_TOKEN_RATE and comp_rate < MAX_PAID_TEXT_TOKEN_RATE
-        if raw.get("paid_only", False):
-            return prompt_rate < MAX_PAID_TEXT_TOKEN_RATE and comp_rate < MAX_PAID_TEXT_TOKEN_RATE
         return prompt_rate <= MAX_TEXT_TOKEN_RATE and comp_rate <= MAX_TEXT_TOKEN_RATE
 
     if category == "image":
@@ -1086,7 +1050,7 @@ def is_model_healthy(entry: dict[str, Any]) -> bool:
 
 def compute_rate_limit_tier(entry: dict[str, Any]) -> str:
     """Map model pricing to 'light', 'medium', or 'heavy' rate-limit tier."""
-    if entry.get("provider") not in ("pollinations", "pollinations_paid"):
+    if entry.get("provider") != "pollinations":
         return entry.get("rate_tier", "medium")
     access = entry.get("access_tier", "quest")
     if access == "free":
@@ -1151,7 +1115,7 @@ def _normalize_text_entry(raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": raw["name"],
         "disp": raw.get("title") or raw["name"].split("/")[-1],
-        "provider": "pollinations_paid" if access_tier == "paid" else "pollinations",
+        "provider": "pollinations",
         "publisher": raw.get("publisher") or "",
         "access_tier": access_tier,
         "aliases": list(raw.get("aliases") or []),
@@ -1177,7 +1141,7 @@ def _normalize_media_entry(raw: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": raw["name"],
         "disp": raw.get("title") or raw["name"].split("/")[-1],
-        "provider": "pollinations_paid" if access_tier == "paid" else "pollinations",
+        "provider": "pollinations",
         "publisher": raw.get("publisher") or "",
         "category": raw.get("category") or "",
         "access_tier": access_tier,
@@ -1505,8 +1469,6 @@ class ModelCatalog:
         vertex_providers = ("vertex", "vertex_meta")
 
         def _is_disallowed(entry: dict[str, Any]) -> bool:
-            if entry.get("access_tier") == "paid":
-                return True
             if not allow_vertex and entry.get("provider") in vertex_providers:
                 return True
             if not allow_metered and entry.get("access_tier") not in ("free", "external"):
@@ -1557,11 +1519,7 @@ class ModelCatalog:
 
     def get_health_summary(self) -> dict[str, Any]:
         counts = {"healthy": 0, "degraded": 0, "down": 0, "unknown": 0}
-        polli_text = [
-            m
-            for m in self.models.values()
-            if m.get("provider") in ("pollinations", "pollinations_paid")
-        ]
+        polli_text = [m for m in self.models.values() if m.get("provider") == "pollinations"]
         for entry in (
             polli_text
             + list(self.image_models.values())
