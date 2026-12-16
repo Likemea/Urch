@@ -110,7 +110,7 @@ def test_budget_filter_text_image_and_audio_ceilings():
             "pricing": {"currency": "pollen", "completionImageTokens": "0.005"},
         }
     )
-    assert not is_model_within_budget(
+    assert is_model_within_budget(
         {
             "name": "black-forest-labs/flux.1.1-pro",
             "category": "image",
@@ -120,8 +120,18 @@ def test_budget_filter_text_image_and_audio_ceilings():
             "pricing": {"currency": "pollen", "completionImageTokens": "0.03"},
         }
     )
-    # Image non-flat per-token: 1024 * 0.0000075 = $0.00768 > $0.0055 -> rejected
     assert not is_model_within_budget(
+        {
+            "name": "black-forest-labs/flux.2-flex",
+            "category": "image",
+            "community": False,
+            "paid_only": False,
+            "flat_rate": True,
+            "pricing": {"currency": "pollen", "completionImageTokens": "0.0375"},
+        }
+    )
+    # Image non-flat per-token: 1024 * 0.0000075 = $0.00768 <= $0.03 -> accepted
+    assert is_model_within_budget(
         {
             "name": "microsoft/mai-image-2.7-flash",
             "category": "image",
@@ -129,6 +139,17 @@ def test_budget_filter_text_image_and_audio_ceilings():
             "paid_only": False,
             "flat_rate": False,
             "pricing": {"currency": "pollen", "completionImageTokens": "0.0000075"},
+        }
+    )
+    # Superseded MAI Image 2.6 variants are excluded
+    assert not is_model_within_budget(
+        {
+            "name": "microsoft/mai-image-2.6-flash",
+            "category": "image",
+            "community": False,
+            "paid_only": False,
+            "flat_rate": False,
+            "pricing": {"currency": "pollen", "completionImageTokens": "0.00001425"},
         }
     )
 

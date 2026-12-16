@@ -79,8 +79,8 @@ class ComputeQuotaManager:
     def __init__(self) -> None:
         self.enabled: bool = True
         self.owner_bypass: bool = True
-        self.cap_5h_usd: float = max(0.0, float(getattr(config, "QUOTA_5H_CAP_USD", 0.10)))
-        self.cap_7d_usd: float = max(0.0, float(getattr(config, "QUOTA_7D_CAP_USD", 0.30)))
+        self.cap_5h_usd: float = max(0.0, float(getattr(config, "QUOTA_5H_CAP_USD", 0.05)))
+        self.cap_7d_usd: float = max(0.0, float(getattr(config, "QUOTA_7D_CAP_USD", 0.15)))
         # Per-user cached snapshot: user_id -> (w5_start, w7_start, used_5h, used_7d)
         self._cache: dict[str, tuple[float | None, float | None, float, float]] = {}
         # Fallback in-memory ledger used only when SQLite is not connected (e.g. unit tests).

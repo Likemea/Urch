@@ -24,8 +24,8 @@ def _install_config_stub():
     cfg.VERTEX_PROJECT_ID = "test-gcp-project"
     cfg.VERTEX_LOCATION = "global"
     cfg.VERTEX_MONTHLY_CAP_USD = 5.0
-    cfg.QUOTA_5H_CAP_USD = 0.10
-    cfg.QUOTA_7D_CAP_USD = 0.30
+    cfg.QUOTA_5H_CAP_USD = 0.05
+    cfg.QUOTA_7D_CAP_USD = 0.15
     sys.modules["systems.core.config"] = cfg
     systems.core.config = cfg
 
@@ -70,7 +70,7 @@ async def fresh_db(tmp_path, monkeypatch):
         quota_mod.compute_quota.clear_cache()
         quota_mod.compute_quota.enabled = True
         quota_mod.compute_quota.owner_bypass = True
-        quota_mod.compute_quota.set_caps(cap_5h_usd=0.10, cap_7d_usd=0.30)
+        quota_mod.compute_quota.set_caps(cap_5h_usd=0.05, cap_7d_usd=0.15)
 
     try:
         yield test_db

@@ -97,18 +97,17 @@ AGENT_TOOLS = [
                     "model": {
                         "type": "string",
                         "description": (
-                            "Model for image generation/editing (e.g. 'moss-image', 'zimage', 'flux', 'klein', "
-                            "'nano-banana-2-lite', 'nano-banana-2.1', 'nano-banana-3', "
-                            "'nano-banana-2', 'nano-banana') "
+                            "Model for image generation/editing (e.g. 'moss-image', 'mai-image-2.7-flash', "
+                            "'flux', 'nano-banana-2-lite', 'nano-banana-2.1') "
                             "or text-to-speech (defaults to 'openai/tts-1')."
                         ),
                     },
                     "image_url": {
                         "type": "string",
                         "description": (
-                            "Optional source image URL to edit with Nano Banana (e.g. user attachment or "
-                            "replied-to image). When set, target one specific change and end `prompt` "
-                            "with a keep clause locking untouched areas."
+                            "Optional source image URL to edit (Nano Banana or MAI Image 2.7 Flash; "
+                            "e.g. user attachment or replied-to image). When set, target one specific "
+                            "change and end `prompt` with a keep clause locking untouched areas."
                         ),
                     },
                     "aspect_ratio": {

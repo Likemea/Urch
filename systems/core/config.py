@@ -42,5 +42,5 @@ VERTEX_PROJECT_ID = os.environ.get("VERTEX_PROJECT_ID", "buoyant-sum-483511-p7")
 VERTEX_LOCATION = os.environ.get("VERTEX_LOCATION", "global").strip() or "global"
 VERTEX_MONTHLY_CAP_USD = max(0.0, get_env_float("VERTEX_MONTHLY_CAP_USD", 5.0))
 
-QUOTA_5H_CAP_USD = max(0.0, get_env_float("QUOTA_5H_CAP_USD", 0.10))
-QUOTA_7D_CAP_USD = max(0.0, get_env_float("QUOTA_7D_CAP_USD", 0.30))
+QUOTA_5H_CAP_USD = max(0.0, get_env_float("QUOTA_5H_CAP_USD", 0.05))
+QUOTA_7D_CAP_USD = max(0.0, get_env_float("QUOTA_7D_CAP_USD", 0.15))

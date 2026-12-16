@@ -17,7 +17,7 @@ POLLINATIONS_MODELS_URL = "https://gen.pollinations.ai/models"
 # Budget ceilings (1 Pollen == $1 USD). Strictly FREE and QUEST (paid_only=False) official models.
 MAX_TEXT_COST_PER_M_TOKENS = 7.5
 MAX_TEXT_TOKEN_RATE = MAX_TEXT_COST_PER_M_TOKENS / 1_000_000.0
-MAX_IMAGE_COST_USD = 0.0055
+MAX_IMAGE_COST_USD = 0.03
 NON_FLAT_IMAGE_TOKEN_ESTIMATE = 1024.0
 MAX_AUDIO_STT_COST_PER_HOUR = 0.50
 MAX_AUDIO_TTS_COST_PER_1K_CHARS = 0.20
@@ -28,11 +28,13 @@ EXCLUDED_MODELS: frozenset[str] = frozenset(
     {
         "openai/gpt-6-sol",
         "openai/gpt-6.1-sol",
+        "microsoft/mai-image-2.6",
+        "microsoft/mai-image-2.6-flash",
     }
 )
 DEFAULT_IMAGE_MODEL = "moss-image"
 DEFAULT_TTS_MODEL = "openai/tts-1"
-FALLBACK_MODEL_KEY = "nemotron-3.5-lightning"
+FALLBACK_MODEL_KEY = "gpt-6-luna"
 
 # Curated Auto-routing pool verified for Discord reliability, speed, and cost.
 AUTO_ROUTABLE_MODELS: frozenset[str] = frozenset(
@@ -149,6 +151,7 @@ PREFERRED_SHORT_KEYS: dict[str, str] = {
     "community/Saauf/laguna-xs-2.1": "laguna-xs-2.1",
     # Image short keys
     "openmoss/moss-image": "moss-image",
+    "microsoft/mai-image-2.7-flash": "mai-image-2.7-flash",
     "tongyi-mai/z-image-turbo": "zimage",
     "black-forest-labs/flux.1-schnell": "flux",
     "black-forest-labs/flux.2-klein-4b": "klein",
@@ -835,6 +838,33 @@ SEED_POLLINATIONS_RAW: list[dict[str, Any]] = [
         "pricing": {"currency": "pollen", "completionImageTokens": "0.005"},
         "health": {"status": "healthy", "success_rate": 97.1, "requests": 5300},
     },
+    {
+        "name": "microsoft/mai-image-2.7-flash",
+        "aliases": [],
+        "category": "image",
+        "publisher": "Microsoft",
+        "community": False,
+        "paid_only": False,
+        "flat_rate": False,
+        "title": "MAI Image 2.7 Flash",
+        "description": "Fast image generation and editing with up to five reference images ($7.5/M output tokens).",
+        "input_modalities": ["text", "image"],
+        "output_modalities": ["image"],
+        "supported_endpoints": [
+            "/v1/images/generations",
+            "/v1/images/edits",
+            "/image/{prompt}",
+            "/v1/responses",
+            "/v1/chat/completions",
+        ],
+        "pricing": {
+            "currency": "pollen",
+            "promptTextTokens": "0.0000013125",
+            "promptImageTokens": "0.000001875",
+            "completionImageTokens": "0.0000075",
+        },
+        "health": {"status": "healthy", "success_rate": 99.8, "requests": 3200},
+    },
     # Audio models (TTS <= $0.20/1K chars, STT <= $0.50/hr)
     {
         "name": "openai/tts-1",
@@ -1258,7 +1288,7 @@ class ModelCatalog:
         # Ensure critical defaults exist even if a live API response omits them transiently.
         if FALLBACK_MODEL_KEY not in new_models:
             for seed in SEED_POLLINATIONS_RAW:
-                if seed["name"] == "nvidia/nemotron-3.5-lightning":
+                if seed["name"] == "openai/gpt-6-luna":
                     new_models[FALLBACK_MODEL_KEY] = _normalize_text_entry(seed)
                     break
 
@@ -1454,8 +1484,8 @@ class ModelCatalog:
         """Return ordered healthy low-cost fallback keys for Pollinations/external failover."""
         preferred = [
             FALLBACK_MODEL_KEY,
+            "nemotron-3.5-lightning",
             "gpt-5-nano",
-            "gpt-6-luna",
             "gpt-5.4-nano",
             "deepseek-v4.1-flash",
             "glm-5.3-flash",

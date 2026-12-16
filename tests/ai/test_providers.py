@@ -86,8 +86,8 @@ async def test_vision_payload_sanitization_and_routing():
     """Verifies that non-vision models have multimodal content flattened, and router prompts include [Vision]."""
     import main as main_mod
 
-    fallback_caps = MODELS[FALLBACK_MODEL_KEY]
-    assert fallback_caps.get("vision") is False
+    non_vision_caps = MODELS["nemotron-3.5-lightning"]
+    assert non_vision_caps.get("vision") is False
 
     multimodal_payload = {
         "messages": [
@@ -101,7 +101,7 @@ async def test_vision_payload_sanitization_and_routing():
         ]
     }
 
-    sanitized = sanitize_payload(multimodal_payload, fallback_caps)
+    sanitized = sanitize_payload(multimodal_payload, non_vision_caps)
     flattened_msg = sanitized["messages"][0]["content"]
     assert isinstance(flattened_msg, str)
     assert "Describe this image:" in flattened_msg

@@ -72,8 +72,8 @@ async def test_session_anchored_5h_and_7d_windows_and_reset(fresh_db):
     assert st0["reset_7d_at"] is None
     assert st0["exhausted"] is False
 
-    # Record $0.030 (Nano Banana 2 Lite) at t0 -> 30% of 5h ($0.10), 10% of 7d ($0.30)
-    await _seed_spend(fresh_db, uid, t0, 0.030)
+    # Record $0.015 at t0 -> 30% of 5h ($0.05), 10% of 7d ($0.15)
+    await _seed_spend(fresh_db, uid, t0, 0.015)
 
     st1 = await compute_quota.get_status(uid, now=t0 + 60.0)
     assert st1["pct_5h"] == pytest.approx(30.0, abs=0.1)
@@ -83,12 +83,12 @@ async def test_session_anchored_5h_and_7d_windows_and_reset(fresh_db):
     assert st1["exhausted"] is False
     assert format_warning_footer(st1) is None
 
-    # Push 5h over $0.10 (+$0.075 = $0.105 total -> 100% 5h, 35% 7d)
+    # Push 5h over $0.05 (+$0.0375 = $0.0525 total -> 100% 5h, 35% 7d)
     await _seed_spend(
         fresh_db,
         uid,
         t0 + 120.0,
-        0.075,
+        0.0375,
         feature="chat",
         model_id="google/gemini-3-flash-preview",
     )
@@ -144,10 +144,10 @@ async def test_owner_bypass_and_warning_footer(fresh_db):
     assert st_enforced["bypassed"] is False
     assert st_enforced["exhausted"] is True
 
-    # Warning footer triggers at >=80% for non-bypassed users
+    # Warning footer triggers at >=80% for non-bypassed users ($0.0425 / $0.05 = 85%)
     uid = "user_warn_85"
     await _seed_spend(
-        fresh_db, uid, t0, 0.085, feature="chat", model_id="google/gemini-3-flash-preview"
+        fresh_db, uid, t0, 0.0425, feature="chat", model_id="google/gemini-3-flash-preview"
     )
     st_warn = await compute_quota.get_status(uid, now=t0 + 5.0)
     warn = format_warning_footer(st_warn)
