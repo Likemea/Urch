@@ -37,4 +37,4 @@ data/*.db
 .pytest_cache/
 
 .sim_output/
-benchmarks/discordbench/results/
+benchmarks/
