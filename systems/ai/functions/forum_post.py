@@ -1,8 +1,9 @@
 # Urch/functions/forum_post.py
-from typing import Optional, Tuple
 import time
+
 import discord
-from systems.bot.safeguard import check_safeguard
+
+from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
 
 FORUM_CHANNEL_ID = 1444006879461376121
 TARGET_GUILD_ID = 1444003568263630900
@@ -15,9 +16,9 @@ async def create_forum_post(
     bot: discord.Client,
     title: str,
     description: str,
-    tag: Optional[str] = None,
-    user_id: Optional[str] = None,
-) -> Tuple[str, Optional[discord.Thread]]:
+    tag: str | None = None,
+    user_id: str | None = None,
+) -> tuple[str, discord.Thread | None]:
     """
     Creates a new post (thread) in the designated forum channel (#urch-bot)
     with optional tag matching ('problem' or 'suggestion').
@@ -42,16 +43,14 @@ async def create_forum_post(
                 None,
             )
 
-    # Pre-execution safeguard evaluation
-    try:
-        safeguard_result = await check_safeguard([], f"Forum post title: {title}", description)
-        verdict = safeguard_result.get("verdict", "safe").lower()
-        if verdict in ["unsafe_input", "unsafe_output", "unsafe_both"]:
-            reason = safeguard_result.get("reasoning", "Content flagged as unsafe.")
-            policy = safeguard_result.get("violated_policy", "Unspecified policy.")
-            return f"Error: Forum post blocked by safeguard policy ({policy}): {reason}", None
-    except Exception as e:
-        print(f"[ForumPost] Safeguard evaluation error: {e}")
+    # Pre-execution safeguard evaluation (fail-closed for public forum posts)
+    safeguard_result = await evaluate_safeguard(
+        check_safeguard, [], f"Forum post title: {title}", description, fail_closed=True
+    )
+    if is_unsafe_verdict(safeguard_result):
+        reason = safeguard_result.get("reasoning", "Content flagged as unsafe.")
+        policy = safeguard_result.get("violated_policy", "Unspecified policy.")
+        return f"Error: Forum post blocked by safeguard policy ({policy}): {reason}", None
 
     title_str = title.strip()[:100]
     content_str = description.strip()
@@ -88,6 +87,7 @@ async def create_forum_post(
             name=title_str,
             content=content_str,
             applied_tags=applied_tags,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
         thread = thread_with_message.thread
         if user_id:

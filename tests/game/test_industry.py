@@ -9,7 +9,6 @@ import pytest
 from systems.bot.commands.autoroll import AutorollCommand, AutorollView
 from systems.bot.commands.forge import ForgeCommand
 from systems.bot.commands.refinery import RefineryCommand
-from systems.core.database import Database
 from systems.game import industry, utils
 from systems.game.raritylist import RARITIES
 from systems.game.refineryrecipes import (
@@ -290,40 +289,6 @@ async def test_manual_roll_crude_oil_and_clover_press(fresh_db, monkeypatch):
     assert res_open["currencies"]["ref_fuel_t1"] == 8
     # 2 rolls * 2.0 manual_clover_mult = 4 Clovers
     assert res_open["last_earned_clovers"] == 4
-
-
-@pytest.mark.asyncio
-async def test_v16_migration_grants_starter_pack_once(tmp_path):
-    db_file = str(tmp_path / "legacy_v15.db")
-    legacy_db = Database(db_path=db_file)
-    await legacy_db.initialize()
-
-    # Simulate a pre-v1.6 database by clearing the migration flag and inserting an active autoroller
-    await legacy_db.ensure_user("vet1")
-    await legacy_db.set_autoroll_status("vet1", True)
-    async with legacy_db._lock:
-        await legacy_db.conn.execute(
-            "DELETE FROM bot_meta WHERE key = 'v16_industrialization_migrated'"
-        )
-        await legacy_db.conn.commit()
-    await legacy_db.close()
-
-    # Re-open: migration must pause autoroll and grant 12 cfuel_mk1 + 20 ref_fuel_t1
-    migrated_db = Database(db_path=db_file)
-    await migrated_db.initialize()
-    vet = await migrated_db.get_user_data("vet1")
-    assert vet["autoroll_active"] == 0
-    assert vet["currencies"]["cfuel_mk1"] == 12
-    assert vet["currencies"]["ref_fuel_t1"] == 20
-    await migrated_db.close()
-
-    # Re-open a second time: strictly idempotent (must not double-grant)
-    again_db = Database(db_path=db_file)
-    await again_db.initialize()
-    vet2 = await again_db.get_user_data("vet1")
-    assert vet2["currencies"]["cfuel_mk1"] == 12
-    assert vet2["currencies"]["ref_fuel_t1"] == 20
-    await again_db.close()
 
 
 @pytest.mark.asyncio

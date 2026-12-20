@@ -4,7 +4,6 @@ Tests for potion recipes, multi-crafting, cap enforcement, charge deduction,
 and dupe potion buffs.
 """
 
-from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
@@ -129,30 +128,6 @@ async def test_buffs_charge_atomic_deduction():
         with patch("systems.game.buffs.currency_remove", AsyncMock(return_value=False)):
             res = await buffs.evaluate_active_buffs(user_id, context="manual")
             assert res.get("luck_mult", 1.0) == 1.0
-
-
-@pytest.mark.asyncio
-async def test_multi_craft_potions_not_wiped_by_sanitizer(fresh_db, monkeypatch):
-    """Verifies legitimate multi-crafted potions survive _sanitize_glitched_potions on restart."""
-    monkeypatch.setattr(utils, "db", fresh_db)
-    user_id = "potion_crafter"
-    await fresh_db.ensure_user(user_id)
-
-    await buffs.apply_potion_craft(user_id, "all_or_nothing_potion", amount=10)
-    user = await fresh_db.get_user_data(user_id)
-    assert user["currencies"]["potion_charge_all_or_nothing_potion"] == 10
-
-    await buffs.apply_potion_craft(user_id, "overclock_potion", amount=15)
-    user = await fresh_db.get_user_data(user_id)
-    now = int(datetime.now(timezone.utc).timestamp())
-    exp = user["currencies"]["potion_exp_overclock_potion"]
-    assert exp >= now + 8900
-
-    await fresh_db._sanitize_glitched_potions()
-
-    user_after = await fresh_db.get_user_data(user_id)
-    assert user_after["currencies"]["potion_charge_all_or_nothing_potion"] == 10
-    assert user_after["currencies"]["potion_exp_overclock_potion"] >= now + 8900
 
 
 @pytest.mark.asyncio

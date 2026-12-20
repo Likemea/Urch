@@ -48,11 +48,11 @@ def resolve_item_key(key: str) -> Tuple[str, str]:
 
 LUCK_GROWTH_PER_ROLL = 0.01
 CHECKLIST_BONUS = 0.03
-DM_HISTORY_LIMIT = 16
-SERVER_HISTORY_LIMIT = 16
+DM_HISTORY_LIMIT = 24
+SERVER_HISTORY_LIMIT = 24
 
 DEFAULT_AI_PARAMS = {
-    "max_completion_tokens": 1000,
+    "max_completion_tokens": 16384,
     "temperature": 0.75,
     "top_p": 1,
     "model": "Auto",
@@ -60,6 +60,11 @@ DEFAULT_AI_PARAMS = {
     "tooling": "Auto",
     "user_persona": "",
     "ai_persona": "",
+    "image_model": "Auto",
+    "image_aspect_ratio": "Auto",
+    "tts_model": "Auto",
+    "tts_voice": "Auto",
+    "stt_model": "Auto",
 }
 
 # --- User Data Functions ---
@@ -679,7 +684,7 @@ async def get_checklist_bonus(user_id: str) -> Dict[str, float]:
     return {"exp_bonus": multiplier, "discovered_count": count}
 
 
-# --- AI Parameters Functions ---
+# --- Urch Parameters Functions ---
 
 
 async def get_user_ai_params(user_id: str) -> Dict[str, any]:
@@ -687,7 +692,7 @@ async def get_user_ai_params(user_id: str) -> Dict[str, any]:
     params = await db.get_user_params(user_id)
 
     for k, v in DEFAULT_AI_PARAMS.items():
-        if k not in params:
+        if k not in params or params[k] is None:
             params[k] = v
 
     return params
@@ -785,13 +790,19 @@ async def update_message_in_history(
     user_id, is_dm, guild_id, message_id, new_content, new_message_ids=None, channel_id=None
 ):
     return await db.update_message_in_history(
-        user_id, is_dm, guild_id, message_id, new_content, new_message_ids, channel_id=channel_id
+        user_id,
+        is_dm,
+        guild_id,
+        message_id,
+        new_content,
+        new_message_ids,
+        channel_id=channel_id if not is_dm else None,
     )
 
 
 async def delete_message_from_history(user_id, is_dm, guild_id, message_id, channel_id=None):
     return await db.delete_message_from_history(
-        user_id, is_dm, guild_id, message_id, channel_id=channel_id
+        user_id, is_dm, guild_id, message_id, channel_id=channel_id if not is_dm else None
     )
 
 
@@ -799,25 +810,30 @@ async def check_reaction_permission(
     user_id, is_dm, guild_id, bot_msg_id, reactor_id, channel_id=None
 ):
     return await db.check_reaction_permission(
-        user_id, is_dm, guild_id, bot_msg_id, reactor_id, channel_id=channel_id
+        user_id,
+        is_dm,
+        guild_id,
+        bot_msg_id,
+        reactor_id,
+        channel_id=channel_id if not is_dm else None,
     )
 
 
 async def get_context_for_message(user_id, is_dm, guild_id, message_id, channel_id=None):
     return await db.get_context_for_message(
-        user_id, is_dm, guild_id, message_id, channel_id=channel_id
+        user_id, is_dm, guild_id, message_id, channel_id=channel_id if not is_dm else None
     )
 
 
 async def get_original_author_for_message(user_id, is_dm, guild_id, message_id, channel_id=None):
     return await db.get_original_author_for_message(
-        user_id, is_dm, guild_id, message_id, channel_id=channel_id
+        user_id, is_dm, guild_id, message_id, channel_id=channel_id if not is_dm else None
     )
 
 
 async def get_message_ids_for_reply(user_id, is_dm, guild_id, message_id, channel_id=None):
     return await db.get_message_ids_for_reply(
-        user_id, is_dm, guild_id, message_id, channel_id=channel_id
+        user_id, is_dm, guild_id, message_id, channel_id=channel_id if not is_dm else None
     )
 
 

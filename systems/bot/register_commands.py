@@ -114,7 +114,7 @@ commands = [
     {
         "name": "ask",
         "type": 1,
-        "description": "Ask Urch something",
+        "description": "Ask Urch a question",
         "integration_types": INTEGRATION_TYPES,
         "contexts": CONTEXTS,
         "options": [
@@ -306,7 +306,7 @@ commands = [
     {
         "name": "analyze",
         "type": 1,
-        "description": "Analyze an image",
+        "description": "Analyze an image with Urch",
         "integration_types": INTEGRATION_TYPES,
         "contexts": CONTEXTS,
         "options": [
@@ -334,7 +334,7 @@ commands = [
     {
         "name": "txt2img",
         "type": 1,
-        "description": "Generate an image via Pollinations",
+        "description": "Generate an image",
         "integration_types": INTEGRATION_TYPES,
         "contexts": CONTEXTS,
         "options": [
@@ -346,26 +346,26 @@ commands = [
             },
             {
                 "name": "model",
-                "description": "AI model to use",
+                "description": "Urch model to use",
                 "type": 3,
                 "required": False,
-                "choices": [
-                    {"name": "Flux Schnell", "value": "flux"},
-                    {"name": "Z-Image Turbo", "value": "zimage"},
-                    {"name": "DreamShaper", "value": "dreamshaper"},
-                ],
+                "autocomplete": True,
             },
             {
                 "name": "width",
-                "description": "Width of the image (128-768)",
+                "description": "Width of the image (128-1024)",
                 "type": 4,
                 "required": False,
+                "min_value": 128,
+                "max_value": 1024,
             },
             {
                 "name": "height",
-                "description": "Height of the image (128-768)",
+                "description": "Height of the image (128-1024)",
                 "type": 4,
                 "required": False,
+                "min_value": 128,
+                "max_value": 1024,
             },
             {
                 "name": "seed",
@@ -380,14 +380,24 @@ commands = [
                 "required": False,
             },
             {
-                "name": "quality",
-                "description": "Image quality (low/medium/high) - gpt-image only",
+                "name": "aspect_ratio",
+                "description": "Aspect ratio (Nano Banana models only)",
                 "type": 3,
                 "required": False,
                 "choices": [
-                    {"name": "Low", "value": "low"},
-                    {"name": "Medium", "value": "medium"},
-                    {"name": "High", "value": "high"},
+                    {"name": r, "value": r}
+                    for r in (
+                        "1:1",
+                        "16:9",
+                        "9:16",
+                        "4:3",
+                        "3:4",
+                        "4:5",
+                        "5:4",
+                        "3:2",
+                        "2:3",
+                        "21:9",
+                    )
                 ],
             },
         ],
@@ -502,6 +512,13 @@ commands = [
                 "required": False,
                 "min_value": 0.25,
                 "max_value": 4.0,
+            },
+            {
+                "name": "model",
+                "description": "TTS model to use",
+                "type": 3,  # STRING
+                "required": False,
+                "autocomplete": True,
             },
         ],
     },

@@ -374,8 +374,10 @@ async def test_on_raw_reaction_add_uses_original_author_id(fresh_db, monkeypatch
             "display_response": "Regenerated answer",
         }
     )
-    monkeypatch.setattr(main_mod, "generate_response", mock_generate)
-    monkeypatch.setattr(main_mod, "check_safeguard", AsyncMock(return_value={"verdict": "safe"}))
+    from systems.bot import events as events_mod
+
+    monkeypatch.setattr(events_mod, "generate_response", mock_generate)
+    monkeypatch.setattr(events_mod, "check_safeguard", AsyncMock(return_value={"verdict": "safe"}))
 
     payload = MagicMock()
     payload.user_id = admin_reactor_id
@@ -392,3 +394,154 @@ async def test_on_raw_reaction_add_uses_original_author_id(fresh_db, monkeypatch
     call_args = mock_generate.call_args
     assert call_args.args[2] == str(orig_author_id)
     assert call_args.kwargs["user"].id == orig_author_id
+    assert mock_message.edit.await_args.kwargs["view"] is None
+
+
+@pytest.mark.asyncio
+async def test_on_raw_reaction_add_stopped_clears_view_without_overwriting_history(
+    fresh_db, monkeypatch
+):
+    """Cancelled regeneration clears any attached view and leaves DB history intact."""
+    import main as main_mod
+
+    guild_id = "888889"
+    channel_id = "777778"
+    orig_author_id = 111112
+    bot_user_id = 555556
+
+    await fresh_db.add_conversation_message(
+        user_id=None,
+        guild_id=guild_id,
+        role="user",
+        content="Question",
+        message_ids=[3001],
+        author_id=str(orig_author_id),
+        channel_id=channel_id,
+    )
+    await fresh_db.add_conversation_message(
+        user_id=None,
+        guild_id=guild_id,
+        role="assistant",
+        content="Original answer",
+        message_ids=[3002],
+        author_id=str(orig_author_id),
+        channel_id=channel_id,
+    )
+
+    mock_bot_user = MagicMock(id=bot_user_id)
+    monkeypatch.setattr(main_mod.bot, "_connection", MagicMock(user=mock_bot_user))
+
+    mock_orig_user = MagicMock(id=orig_author_id)
+    mock_orig_user.name = "OriginalUser"
+
+    mock_channel = MagicMock(id=int(channel_id))
+    mock_message = MagicMock(id=3002)
+    mock_message.author.id = bot_user_id
+    mock_message.channel = mock_channel
+    mock_message.guild = MagicMock(id=int(guild_id))
+    mock_message.remove_reaction = AsyncMock()
+    mock_message.edit = AsyncMock()
+    mock_channel.fetch_message = AsyncMock(return_value=mock_message)
+
+    monkeypatch.setattr(main_mod.bot, "get_channel", MagicMock(return_value=mock_channel))
+    monkeypatch.setattr(main_mod.bot, "get_user", MagicMock(return_value=mock_orig_user))
+
+    mock_generate = AsyncMock(
+        return_value={
+            "raw_response": "⏹️ Stopped.",
+            "display_response": "⏹️ Stopped.\n\n-# Used 1 🔎 Search • 1.2s",
+            "stopped": True,
+        }
+    )
+    from systems.bot import events as events_mod
+
+    mock_safeguard = AsyncMock(return_value={"verdict": "safe"})
+    monkeypatch.setattr(events_mod, "generate_response", mock_generate)
+    monkeypatch.setattr(events_mod, "check_safeguard", mock_safeguard)
+
+    payload = MagicMock()
+    payload.user_id = orig_author_id
+    payload.channel_id = int(channel_id)
+    payload.guild_id = int(guild_id)
+    payload.message_id = 3002
+    payload.emoji = "♻️"
+    payload.member = MagicMock()
+    payload.member.guild_permissions.administrator = False
+
+    await main_mod.on_raw_reaction_add(payload)
+
+    mock_safeguard.assert_not_awaited()
+    mock_message.edit.assert_awaited_once()
+    assert mock_message.edit.await_args.kwargs["view"] is None
+    assert "Stopped." in mock_message.edit.await_args.kwargs["content"]
+
+    history = await fresh_db.get_messages_for_context(
+        user_id=None, guild_id=guild_id, channel_id=channel_id
+    )
+    assert history[-1]["content"] == "Original answer"
+
+
+@pytest.mark.asyncio
+async def test_on_raw_reaction_add_regenerates_dm_message(fresh_db, monkeypatch):
+    """DM regeneration must find context even though DM rows store channel_id=NULL."""
+    import main as main_mod
+    from systems.bot import events as events_mod
+
+    dm_user_id = 444444
+    bot_user_id = 555557
+
+    await fresh_db.add_conversation_message(
+        user_id=str(dm_user_id),
+        guild_id=None,
+        role="user",
+        content="DM question",
+        message_ids=[4001],
+        author_id=str(dm_user_id),
+        channel_id=None,
+    )
+    await fresh_db.add_conversation_message(
+        user_id=str(dm_user_id),
+        guild_id=None,
+        role="assistant",
+        content="DM initial answer",
+        message_ids=[4002],
+        author_id=str(dm_user_id),
+        channel_id=None,
+    )
+
+    mock_bot_user = MagicMock(id=bot_user_id)
+    monkeypatch.setattr(main_mod.bot, "_connection", MagicMock(user=mock_bot_user))
+
+    mock_dm_channel = MagicMock(spec=discord.DMChannel)
+    mock_dm_channel.id = 999001
+    mock_message = MagicMock(id=4002)
+    mock_message.author.id = bot_user_id
+    mock_message.channel = mock_dm_channel
+    mock_message.guild = None
+    mock_message.edit = AsyncMock()
+    mock_dm_channel.fetch_message = AsyncMock(return_value=mock_message)
+
+    monkeypatch.setattr(main_mod.bot, "get_channel", MagicMock(return_value=mock_dm_channel))
+    monkeypatch.setattr(
+        main_mod.bot, "get_user", MagicMock(return_value=MagicMock(id=dm_user_id, name="DMUser"))
+    )
+
+    mock_generate = AsyncMock(
+        return_value={"raw_response": "DM regenerated", "display_response": "DM regenerated"}
+    )
+    monkeypatch.setattr(events_mod, "generate_response", mock_generate)
+    monkeypatch.setattr(events_mod, "check_safeguard", AsyncMock(return_value={"verdict": "safe"}))
+
+    payload = MagicMock(
+        user_id=dm_user_id,
+        channel_id=999001,
+        guild_id=None,
+        message_id=4002,
+        emoji="♻️",
+        member=None,
+    )
+
+    await events_mod.on_raw_reaction_add(payload)
+
+    mock_generate.assert_awaited_once()
+    assert mock_message.edit.await_args.kwargs["content"] == "DM regenerated"

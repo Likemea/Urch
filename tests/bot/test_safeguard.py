@@ -38,7 +38,11 @@ def test_rate_limiter_tier_models_exist_in_models():
 async def test_ask_command_blocked_by_kill_switch():
     bot = MagicMock()
     bot.rate_limiter = MagicMock()
-    bot.rate_limiter.check.return_value = (False, 0.0, "⛔ AI responses are temporarily disabled.")
+    bot.rate_limiter.check.return_value = (
+        False,
+        0.0,
+        "⛔ Urch responses are temporarily disabled.",
+    )
 
     cmd = AskCommand(bot)
     interaction = MagicMock(spec=discord.Interaction)
@@ -49,7 +53,7 @@ async def test_ask_command_blocked_by_kill_switch():
     await cmd.prompt.callback(cmd, interaction, "Hello")
 
     interaction.response.send_message.assert_awaited_once_with(
-        "⛔ AI responses are temporarily disabled.", ephemeral=True
+        "⛔ Urch responses are temporarily disabled.", ephemeral=True
     )
     interaction.response.defer.assert_not_called()
 
@@ -89,7 +93,11 @@ async def test_ask_command_safeguard_block():
 async def test_analyze_command_blocked_by_kill_switch():
     bot = MagicMock()
     bot.rate_limiter = MagicMock()
-    bot.rate_limiter.check.return_value = (False, 0.0, "⛔ AI responses are temporarily disabled.")
+    bot.rate_limiter.check.return_value = (
+        False,
+        0.0,
+        "⛔ Urch responses are temporarily disabled.",
+    )
 
     cmd = AnalyzeCommand(bot)
     interaction = MagicMock(spec=discord.Interaction)
@@ -103,7 +111,7 @@ async def test_analyze_command_blocked_by_kill_switch():
     await cmd.analyze_slash.callback(cmd, interaction, file_att, "Analyze this")
 
     interaction.response.send_message.assert_awaited_once_with(
-        "⛔ AI responses are temporarily disabled.", ephemeral=True
+        "⛔ Urch responses are temporarily disabled.", ephemeral=True
     )
     interaction.response.defer.assert_not_called()
 
@@ -112,7 +120,11 @@ async def test_analyze_command_blocked_by_kill_switch():
 async def test_txt2img_tts_transcribe_blocked_by_kill_switch():
     bot = MagicMock()
     bot.rate_limiter = MagicMock()
-    bot.rate_limiter.check.return_value = (False, 0.0, "⛔ AI responses are temporarily disabled.")
+    bot.rate_limiter.check.return_value = (
+        False,
+        0.0,
+        "⛔ Urch responses are temporarily disabled.",
+    )
 
     cmd1 = Txt2ImgCommand(bot)
     int1 = MagicMock(spec=discord.Interaction)
@@ -121,7 +133,7 @@ async def test_txt2img_tts_transcribe_blocked_by_kill_switch():
     int1.response.defer = AsyncMock()
     await cmd1.txt2img.callback(cmd1, int1, "a sunset")
     int1.response.send_message.assert_awaited_once_with(
-        "⛔ AI responses are temporarily disabled.", ephemeral=True
+        "⛔ Urch responses are temporarily disabled.", ephemeral=True
     )
     int1.response.defer.assert_not_called()
 
@@ -132,7 +144,7 @@ async def test_txt2img_tts_transcribe_blocked_by_kill_switch():
     int2.response.defer = AsyncMock()
     await cmd2.tts.callback(cmd2, int2, "hello world")
     int2.response.send_message.assert_awaited_once_with(
-        "⛔ AI responses are temporarily disabled.", ephemeral=True
+        "⛔ Urch responses are temporarily disabled.", ephemeral=True
     )
     int2.response.defer.assert_not_called()
 
@@ -144,7 +156,7 @@ async def test_txt2img_tts_transcribe_blocked_by_kill_switch():
     audio_att = MagicMock(spec=discord.Attachment)
     await cmd3.transcribe_slash.callback(cmd3, int3, file=audio_att)
     int3.response.send_message.assert_awaited_once_with(
-        "⛔ AI responses are temporarily disabled.", ephemeral=True
+        "⛔ Urch responses are temporarily disabled.", ephemeral=True
     )
     int3.response.defer.assert_not_called()
 

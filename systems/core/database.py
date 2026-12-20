@@ -59,6 +59,11 @@ VALID_PARAM_COLUMNS = {
     "ai_persona",
     "active_persona",
     "last_summary_time",
+    "image_model",
+    "image_aspect_ratio",
+    "tts_model",
+    "tts_voice",
+    "stt_model",
 }
 
 
@@ -106,20 +111,6 @@ class Database:
         """):
             pass
 
-        for alter_sql in (
-            "ALTER TABLE users ADD COLUMN autoroll_active BOOLEAN DEFAULT 0",
-            "ALTER TABLE users ADD COLUMN pit_luck REAL DEFAULT 0.0",
-            "ALTER TABLE users ADD COLUMN autoroll_fuel_type TEXT",
-            "ALTER TABLE users ADD COLUMN autoroll_fuel_seconds REAL DEFAULT 0.0",
-            "ALTER TABLE users ADD COLUMN autoroll_fuel_burned REAL DEFAULT 0.0",
-        ):
-            try:
-                async with self.conn.execute(alter_sql):
-                    pass
-                await self.conn.commit()
-            except aiosqlite.OperationalError:
-                pass
-
         # User inventory table
         async with self.conn.execute("""
             CREATE TABLE IF NOT EXISTS user_inventory (
@@ -159,7 +150,7 @@ class Database:
         async with self.conn.execute("""
             CREATE TABLE IF NOT EXISTS user_params (
                 user_id TEXT PRIMARY KEY,
-                max_completion_tokens INTEGER DEFAULT 1000,
+                max_completion_tokens INTEGER DEFAULT 16384,
                 temperature REAL DEFAULT 0.75,
                 top_p REAL DEFAULT 1.0,
                 model TEXT DEFAULT 'Auto',
@@ -168,19 +159,30 @@ class Database:
                 user_persona TEXT DEFAULT '',
                 ai_persona TEXT DEFAULT '',
                 active_persona TEXT DEFAULT 'Default',
-                last_summary_time TEXT
+                last_summary_time TEXT,
+                image_model TEXT DEFAULT 'Auto',
+                image_aspect_ratio TEXT DEFAULT 'Auto',
+                tts_model TEXT DEFAULT 'Auto',
+                tts_voice TEXT DEFAULT 'Auto',
+                stt_model TEXT DEFAULT 'Auto'
             )
         """):
             pass
 
-        try:
-            async with self.conn.execute(
-                "ALTER TABLE user_params ADD COLUMN tooling TEXT DEFAULT 'Auto'"
-            ):
-                pass
-            await self.conn.commit()
-        except aiosqlite.OperationalError:
-            pass
+        async with self.conn.execute("PRAGMA table_info(user_params)") as cursor:
+            existing_param_cols = {row[1] for row in await cursor.fetchall()}
+        for col_name in (
+            "image_model",
+            "image_aspect_ratio",
+            "tts_model",
+            "tts_voice",
+            "stt_model",
+        ):
+            if col_name not in existing_param_cols:
+                async with self.conn.execute(
+                    f"ALTER TABLE user_params ADD COLUMN {col_name} TEXT DEFAULT 'Auto'"
+                ):
+                    pass
 
         # User personas table
         async with self.conn.execute("""
@@ -209,13 +211,6 @@ class Database:
             )
         """):
             pass
-
-        async with self.conn.execute("PRAGMA table_info(conversation_history)") as cur:
-            cols = [r["name"] for r in await cur.fetchall()]
-            if "channel_id" not in cols:
-                await self.conn.execute(
-                    "ALTER TABLE conversation_history ADD COLUMN channel_id TEXT"
-                )
 
         # indexes for performance
         async with self.conn.execute("""
@@ -286,9 +281,48 @@ class Database:
         """):
             pass
 
+        async with self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS ai_usage_metrics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp REAL NOT NULL,
+                feature TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                access_tier TEXT NOT NULL,
+                user_id TEXT,
+                prompt_tokens INTEGER DEFAULT 0,
+                completion_tokens INTEGER DEFAULT 0,
+                units REAL DEFAULT 0.0,
+                estimated_cost_usd REAL DEFAULT 0.0,
+                latency_ms REAL DEFAULT 0.0,
+                status TEXT DEFAULT 'ok',
+                error_code TEXT
+            )
+        """):
+            pass
+        async with self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_usage_time ON ai_usage_metrics (timestamp)"
+        ):
+            pass
+        async with self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_usage_model ON ai_usage_metrics (model_id, timestamp)"
+        ):
+            pass
+        async with self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_usage_user_time ON ai_usage_metrics (user_id, timestamp)"
+        ):
+            pass
+
+        async with self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_quota_windows (
+                user_id TEXT PRIMARY KEY,
+                window_5h_start REAL,
+                window_7d_start REAL
+            )
+        """):
+            pass
+
         await self.conn.commit()
-        await self._sanitize_glitched_potions()
-        await self._migrate_v16_industrialization()
         logger.info("Database initialized successfully")
 
     async def _commit_if_not_in_tx(self):
@@ -363,111 +397,6 @@ class Database:
                 self._user_locks.pop(uid, None)
                 self._lock_usage.pop(uid, None)
                 self._user_lock_refcount.pop(uid, None)
-
-    async def _sanitize_glitched_potions(self):
-        """One-time / startup normalization for glitched potion durations and charges."""
-        try:
-            now = int(datetime.now(timezone.utc).timestamp())
-            MAX_DURATION_SECONDS = 86400  # 24 hours max active duration
-            MAX_CHARGES = 1000
-
-            async with self._lock:
-                async with self.conn.execute(
-                    "SELECT user_id, currency_type, amount FROM user_currencies WHERE currency_type LIKE 'potion_%'"
-                ) as cursor:
-                    rows = await cursor.fetchall()
-
-                updates = []
-                for row in rows:
-                    user_id = row["user_id"]
-                    curr_type = row["currency_type"]
-                    amount = row["amount"]
-
-                    if curr_type.startswith("potion_exp_"):
-                        # Expired potion: clean up
-                        if 0 < amount <= now:
-                            updates.append((0, user_id, curr_type))
-                        # Duration exceeds max limit (24 hours): clamp to max duration from now
-                        elif amount > now + MAX_DURATION_SECONDS:
-                            new_exp = now + MAX_DURATION_SECONDS
-                            updates.append((new_exp, user_id, curr_type))
-
-                    elif curr_type.startswith("potion_charge_"):
-                        # Charge exceeds max limit: clamp to 1000 charges
-                        if amount > MAX_CHARGES:
-                            updates.append((MAX_CHARGES, user_id, curr_type))
-                        elif amount <= 0:
-                            updates.append((0, user_id, curr_type))
-
-                if updates:
-                    for new_val, uid, ctype in updates:
-                        if new_val == 0:
-                            await self.conn.execute(
-                                "DELETE FROM user_currencies WHERE user_id = ? AND currency_type = ?",
-                                (uid, ctype),
-                            )
-                        else:
-                            await self.conn.execute(
-                                "UPDATE user_currencies SET amount = ? WHERE user_id = ? AND currency_type = ?",
-                                (new_val, uid, ctype),
-                            )
-                    await self._commit_if_not_in_tx()
-                    logger.info(f"Sanitized {len(updates)} glitched potion entries in database.")
-        except Exception as e:
-            logger.warning(f"Error while sanitizing glitched potions: {e}")
-
-    async def _migrate_v16_industrialization(self):
-        """One-time migration: pauses legacy autorollers and grants a starter fuel pack."""
-        try:
-            async with self._lock:
-                async with self.conn.execute(
-                    "SELECT value FROM bot_meta WHERE key = 'v16_industrialization_migrated'"
-                ) as cur:
-                    if await cur.fetchone():
-                        return
-
-                async with self.transaction():
-                    async with self.conn.execute(
-                        """
-                        SELECT DISTINCT u.user_id
-                        FROM users u
-                        LEFT JOIN user_upgrades upg
-                            ON u.user_id = upg.user_id
-                            AND upg.category = 'roll'
-                            AND upg.upgrade_key = 'autoroll_unlock'
-                            AND upg.tier >= 1
-                        WHERE u.autoroll_active = 1 OR upg.user_id IS NOT NULL
-                        """
-                    ) as cur:
-                        rows = await cur.fetchall()
-                        migrated_users = [row["user_id"] for row in rows]
-
-                    if migrated_users:
-                        await self.conn.execute(
-                            "UPDATE users SET autoroll_active = 0 WHERE autoroll_active = 1"
-                        )
-                        starter_rows = []
-                        for uid in migrated_users:
-                            starter_rows.append((uid, "cfuel_mk1", 12))
-                            starter_rows.append((uid, "ref_fuel_t1", 20))
-                        await self.conn.executemany(
-                            """
-                            INSERT INTO user_currencies (user_id, currency_type, amount)
-                            VALUES (?, ?, ?)
-                            ON CONFLICT(user_id, currency_type) DO UPDATE SET
-                                amount = amount + excluded.amount
-                            """,
-                            starter_rows,
-                        )
-                        logger.info(
-                            f"v1.6 migration: paused autoroll and granted starter fuel to {len(migrated_users)} users."
-                        )
-
-                    await self.conn.execute(
-                        "INSERT OR REPLACE INTO bot_meta (key, value) VALUES ('v16_industrialization_migrated', '1')"
-                    )
-        except Exception as e:
-            logger.warning(f"Error during v1.6 industrialization migration: {e}")
 
     async def _check_conn(self):
         if not self.conn:
@@ -1166,7 +1095,7 @@ class Database:
 
     def _get_default_params(self) -> Dict[str, Any]:
         return {
-            "max_completion_tokens": 1000,
+            "max_completion_tokens": 16384,
             "temperature": 0.75,
             "top_p": 1.0,
             "model": "Auto",
@@ -1176,6 +1105,11 @@ class Database:
             "ai_persona": "",
             "active_persona": "Default",
             "last_summary_time": None,
+            "image_model": "Auto",
+            "image_aspect_ratio": "Auto",
+            "tts_model": "Auto",
+            "tts_voice": "Auto",
+            "stt_model": "Auto",
         }
 
     async def set_user_params(self, user_id: str, params: Dict[str, Any]):
@@ -1187,12 +1121,13 @@ class Database:
                 INSERT OR REPLACE INTO user_params 
                 (user_id, max_completion_tokens, temperature, top_p, model, reasoning, tooling,
                  user_persona,
-                 ai_persona, active_persona, last_summary_time)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ai_persona, active_persona, last_summary_time,
+                 image_model, image_aspect_ratio, tts_model, tts_voice, stt_model)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     user_id,
-                    params.get("max_completion_tokens", 1000),
+                    params.get("max_completion_tokens", 16384),
                     params.get("temperature", 0.75),
                     params.get("top_p", 1.0),
                     params.get("model", "Auto"),
@@ -1202,6 +1137,11 @@ class Database:
                     params.get("ai_persona", ""),
                     params.get("active_persona", "Default"),
                     params.get("last_summary_time"),
+                    params.get("image_model", "Auto"),
+                    params.get("image_aspect_ratio", "Auto"),
+                    params.get("tts_model", "Auto"),
+                    params.get("tts_voice", "Auto"),
+                    params.get("stt_model", "Auto"),
                 ),
             ):
                 await self._commit_if_not_in_tx()
@@ -1951,6 +1891,276 @@ class Database:
                 stats["total_clovers"] = row[0] if row else 0
 
         return stats
+
+    async def record_ai_usage(
+        self,
+        *,
+        timestamp: float,
+        feature: str,
+        provider: str,
+        model_id: str,
+        access_tier: str,
+        user_id: Optional[str],
+        prompt_tokens: int,
+        completion_tokens: int,
+        units: float,
+        estimated_cost_usd: float,
+        latency_ms: float,
+        status: str,
+        error_code: Optional[str] = None,
+    ) -> None:
+        """Persist a single usage event for centralized budget telemetry."""
+        await self._check_conn()
+        async with self._lock:
+            async with self.conn.execute(
+                """
+                INSERT INTO ai_usage_metrics (
+                    timestamp, feature, provider, model_id, access_tier,
+                    user_id, prompt_tokens, completion_tokens, units,
+                    estimated_cost_usd, latency_ms, status, error_code
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    timestamp,
+                    feature,
+                    provider,
+                    model_id,
+                    access_tier,
+                    user_id,
+                    prompt_tokens,
+                    completion_tokens,
+                    units,
+                    estimated_cost_usd,
+                    latency_ms,
+                    status,
+                    error_code,
+                ),
+            ):
+                pass
+            await self._commit_if_not_in_tx()
+
+    async def get_ai_usage_summary(self, hours: int = 24) -> Dict[str, Any]:
+        """Aggregate usage, estimated Quest spend, and peak burst RPM over the last N hours."""
+        await self._check_conn()
+        cutoff = datetime.now(timezone.utc).timestamp() - (max(1, hours) * 3600)
+        async with self._lock:
+            async with self.conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_requests,
+                    SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_requests,
+                    SUM(CASE WHEN status = 'fallback' THEN 1 ELSE 0 END) AS fallback_requests,
+                    SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error_requests,
+                    SUM(CASE WHEN access_tier = 'free' THEN 1 ELSE 0 END) AS free_requests,
+                    SUM(CASE WHEN access_tier = 'quest' THEN 1 ELSE 0 END) AS quest_requests,
+                    SUM(CASE WHEN access_tier = 'external' THEN 1 ELSE 0 END) AS external_requests,
+                    SUM(CASE WHEN access_tier = 'vertex' THEN 1 ELSE 0 END) AS vertex_requests,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0.0) AS estimated_cost_usd,
+                    COALESCE(AVG(latency_ms), 0.0) AS avg_latency_ms
+                FROM ai_usage_metrics
+                WHERE timestamp >= ?
+                """,
+                (cutoff,),
+            ) as cur:
+                row = await cur.fetchone()
+
+            async with self.conn.execute(
+                """
+                SELECT COALESCE(MAX(cnt), 0) AS peak_rpm
+                FROM (
+                    SELECT CAST(timestamp / 60 AS INTEGER) AS minute_bucket, COUNT(*) AS cnt
+                    FROM ai_usage_metrics
+                    WHERE timestamp >= ?
+                    GROUP BY minute_bucket
+                )
+                """,
+                (cutoff,),
+            ) as cur:
+                peak_row = await cur.fetchone()
+
+            async with self.conn.execute(
+                """
+                SELECT model_id, COUNT(*) AS reqs, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost
+                FROM ai_usage_metrics
+                WHERE timestamp >= ?
+                GROUP BY model_id
+                ORDER BY cost DESC, reqs DESC
+                LIMIT 5
+                """,
+                (cutoff,),
+            ) as cur:
+                top_models = [
+                    {"model_id": r["model_id"], "requests": r["reqs"], "cost": r["cost"]}
+                    for r in await cur.fetchall()
+                ]
+
+            async with self.conn.execute(
+                """
+                SELECT feature, COUNT(*) AS reqs, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost
+                FROM ai_usage_metrics
+                WHERE timestamp >= ?
+                GROUP BY feature
+                ORDER BY cost DESC, reqs DESC
+                LIMIT 5
+                """,
+                (cutoff,),
+            ) as cur:
+                top_features = [
+                    {"feature": r["feature"], "requests": r["reqs"], "cost": r["cost"]}
+                    for r in await cur.fetchall()
+                ]
+
+            async with self.conn.execute(
+                """
+                SELECT user_id, COUNT(*) AS reqs, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost
+                FROM ai_usage_metrics
+                WHERE timestamp >= ? AND user_id IS NOT NULL
+                GROUP BY user_id
+                ORDER BY reqs DESC
+                LIMIT 5
+                """,
+                (cutoff,),
+            ) as cur:
+                top_users = [
+                    {"user_id": r["user_id"], "requests": r["reqs"], "cost": r["cost"]}
+                    for r in await cur.fetchall()
+                ]
+
+        return {
+            "hours": hours,
+            "total_requests": int(row["total_requests"] or 0) if row else 0,
+            "ok_requests": int(row["ok_requests"] or 0) if row else 0,
+            "fallback_requests": int(row["fallback_requests"] or 0) if row else 0,
+            "error_requests": int(row["error_requests"] or 0) if row else 0,
+            "free_requests": int(row["free_requests"] or 0) if row else 0,
+            "quest_requests": int(row["quest_requests"] or 0) if row else 0,
+            "external_requests": int(row["external_requests"] or 0) if row else 0,
+            "vertex_requests": int(row["vertex_requests"] or 0) if row else 0,
+            "prompt_tokens": int(row["prompt_tokens"] or 0) if row else 0,
+            "completion_tokens": int(row["completion_tokens"] or 0) if row else 0,
+            "estimated_cost_usd": float(row["estimated_cost_usd"] or 0.0) if row else 0.0,
+            "avg_latency_ms": round(float(row["avg_latency_ms"] or 0.0), 1) if row else 0.0,
+            "peak_rpm": int(peak_row["peak_rpm"] or 0) if peak_row else 0,
+            "top_models": top_models,
+            "top_features": top_features,
+            "top_users": top_users,
+        }
+
+    async def get_provider_monthly_spend(
+        self,
+        provider: str | tuple[str, ...],
+        *,
+        year: int | None = None,
+        month: int | None = None,
+    ) -> Dict[str, Any]:
+        """Aggregate a provider's (or provider group's) UTC calendar-month spend and tokens."""
+        await self._check_conn()
+        providers = (provider,) if isinstance(provider, str) else tuple(provider)
+        placeholders = ",".join("?" for _ in providers)
+        now_utc = datetime.now(timezone.utc)
+        target_year = year if year is not None else now_utc.year
+        target_month = month if month is not None else now_utc.month
+        month_start = datetime(target_year, target_month, 1, tzinfo=timezone.utc).timestamp()
+        if target_month == 12:
+            month_end = datetime(target_year + 1, 1, 1, tzinfo=timezone.utc).timestamp()
+        else:
+            month_end = datetime(target_year, target_month + 1, 1, tzinfo=timezone.utc).timestamp()
+
+        async with self._lock:
+            async with self.conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                    COALESCE(SUM(estimated_cost_usd), 0.0) AS spend_usd
+                FROM ai_usage_metrics
+                WHERE provider IN ({placeholders}) AND timestamp >= ? AND timestamp < ?
+                """,
+                (*providers, month_start, month_end),
+            ) as cur:
+                row = await cur.fetchone()
+
+        return {
+            "provider": providers[0] if len(providers) == 1 else ",".join(providers),
+            "requests": int(row["requests"] or 0) if row else 0,
+            "prompt_tokens": int(row["prompt_tokens"] or 0) if row else 0,
+            "completion_tokens": int(row["completion_tokens"] or 0) if row else 0,
+            "spend_usd": float(row["spend_usd"] or 0.0) if row else 0.0,
+        }
+
+    async def get_user_quota_windows(self, user_id: str) -> tuple[float | None, float | None]:
+        """Return (window_5h_start, window_7d_start) timestamps for a user."""
+        if not self.conn:
+            return None, None
+        async with self._lock:
+            async with self.conn.execute(
+                "SELECT window_5h_start, window_7d_start FROM user_quota_windows WHERE user_id = ?",
+                (str(user_id),),
+            ) as cur:
+                row = await cur.fetchone()
+        if not row:
+            return None, None
+        return (
+            float(row["window_5h_start"]) if row["window_5h_start"] is not None else None,
+            float(row["window_7d_start"]) if row["window_7d_start"] is not None else None,
+        )
+
+    async def set_user_quota_windows(
+        self,
+        user_id: str,
+        window_5h_start: float | None,
+        window_7d_start: float | None,
+    ) -> None:
+        """Persist active session-anchored 5h and 7d quota window start timestamps."""
+        if not self.conn:
+            return
+        async with self._lock:
+            await self.conn.execute(
+                """
+                INSERT INTO user_quota_windows (user_id, window_5h_start, window_7d_start)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    window_5h_start = excluded.window_5h_start,
+                    window_7d_start = excluded.window_7d_start
+                """,
+                (str(user_id), window_5h_start, window_7d_start),
+            )
+            await self._commit_if_not_in_tx()
+
+    async def get_user_metered_spend_since(self, user_id: str, since_ts: float) -> float:
+        """Sum positive estimated_cost_usd for a user since `since_ts`."""
+        if not self.conn:
+            return 0.0
+        async with self._lock:
+            async with self.conn.execute(
+                """
+                SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS spend_usd
+                FROM ai_usage_metrics
+                WHERE user_id = ? AND timestamp >= ? AND estimated_cost_usd > 0
+                """,
+                (str(user_id), float(since_ts)),
+            ) as cur:
+                row = await cur.fetchone()
+        return float(row["spend_usd"] or 0.0) if row else 0.0
+
+    async def reset_user_quota_windows(self, user_id: str | None = None) -> int:
+        """Clear quota window anchors for one user or all users."""
+        if not self.conn:
+            return 0
+        async with self._lock:
+            if user_id is not None:
+                cur = await self.conn.execute(
+                    "DELETE FROM user_quota_windows WHERE user_id = ?",
+                    (str(user_id),),
+                )
+            else:
+                cur = await self.conn.execute("DELETE FROM user_quota_windows")
+            deleted = cur.rowcount or 0
+            await self._commit_if_not_in_tx()
+        return deleted
 
     async def close(self):
         async with self._lock:

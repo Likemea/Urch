@@ -68,13 +68,16 @@ async def test_diagnose_prevents_concurrent_runs_and_uses_to_thread():
 
 def test_model_select_options_never_exceed_discord_limit():
     """Verify that ModelSelect limits options per page to <= 25 even if 35 models are configured."""
+    import sys
+
+    settings_mod = sys.modules["systems.bot.commands.settings"]
     fake_models = {f"model_{i}": {"disp": f"Model {i}", "id": f"m/{i}"} for i in range(35)}
 
-    with patch("systems.bot.commands.settings.MODEL_LIST", fake_models):
-        chunks = get_model_page_data()
+    with patch.object(settings_mod, "MODEL_LIST", fake_models):
+        chunks = settings_mod.get_model_page_data()
         assert len(chunks) > 1
         for page_idx in range(len(chunks)):
-            select = ModelSelect(user_id="123", current_model="Auto", page=page_idx)
+            select = settings_mod.ModelSelect(user_id="123", current_model="Auto", page=page_idx)
             assert len(select.options) <= 25
 
 

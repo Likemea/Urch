@@ -194,7 +194,7 @@ def _create_sample_png() -> bytes:
         img = Image.new("RGB", (96, 96), color=(50, 100, 150))
         draw = ImageDraw.Draw(img)
         draw.rectangle([10, 10, 85, 85], outline=(255, 255, 255), width=2)
-        draw.text((20, 40), "Urch AI", fill=(255, 255, 0))
+        draw.text((20, 40), "Urch", fill=(255, 255, 0))
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue()

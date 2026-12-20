@@ -1,333 +1,370 @@
-# Urch/providers.py
+# systems/ai/providers.py
 """
 Provider-agnostic inference layer for Urch.
-Supports Groq and Pollinations.ai (gen.pollinations.ai unified API).
-All providers expose an OpenAI-compatible /v1/chat/completions endpoint.
+Supports Groq, Google AI Studio, and Pollinations.ai (gen.pollinations.ai unified API),
+backed by the live Pollinations catalog and centralized usage tracking.
 """
 
+from __future__ import annotations
+
 import asyncio
-import aiohttp
 import json
+import time
+from contextvars import ContextVar
+from typing import Any
+
+import aiohttp
+
+from systems.ai.catalog import (
+    FALLBACK_MODEL_KEY,
+    catalog,
+    is_model_healthy,
+)
+from systems.ai.prompts import wrap_untrusted_tool_output
+from systems.ai.quota import compute_quota
+from systems.ai.usage import current_usage_user_id, usage_tracker
 from systems.core import config
-from typing import Optional
+
+DEFAULT_PROVIDER_TIMEOUT = 90.0
+DEFAULT_MAX_COMPLETION_TOKENS = 16384
+
+# Async-task-scoped timeout so agent loops clamp HTTP waits without breaking 2-arg call_provider mocks.
+current_request_timeout: ContextVar[float | None] = ContextVar(
+    "current_request_timeout", default=None
+)
 
 
 class ProviderClientError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        error_code: str | None = None,
+        retry_after: float | None = None,
+        fix_url: str | None = None,
+    ):
         self.status = status
         self.message = message
+        self.error_code = error_code
+        self.retry_after = retry_after
+        self.fix_url = fix_url
         super().__init__(f"Client error {status}: {message}")
 
 
+def _parse_client_error(status: int, body: str, headers: Any = None) -> ProviderClientError:
+    error_code = None
+    fix_url = None
+    message = body
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                error_code = err.get("code")
+                fix_url = err.get("fixUrl")
+                if err.get("message"):
+                    message = str(err["message"])
+    except Exception:
+        pass
+
+    retry_after = None
+    if headers is not None:
+        raw_ra = headers.get("Retry-After")
+        if raw_ra:
+            try:
+                retry_after = float(raw_ra)
+            except (TypeError, ValueError):
+                retry_after = None
+
+    return ProviderClientError(
+        status,
+        message,
+        error_code=error_code,
+        retry_after=retry_after,
+        fix_url=fix_url,
+    )
+
+
 # ── Provider Registry ─────────────────────────────────────────────────────────
-PROVIDERS: dict = {
+_VERTEX_SCOPES = ("https://www.googleapis.com/auth/cloud-platform",)
+_VERTEX_PROVIDERS = frozenset({"vertex", "vertex_meta"})
+_vertex_credentials: Any = None
+_vertex_auth_lock: asyncio.Lock | None = None
+
+
+def _build_vertex_url(project_id: str, location: str = "global") -> str:
+    loc = (location or "global").strip() or "global"
+    host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
+    return (
+        f"https://{host}/v1/projects/{project_id}/locations/{loc}"
+        "/endpoints/openapi/chat/completions"
+    )
+
+
+def _build_vertex_meta_url(project_id: str, location: str = "global") -> str:
+    loc = (location or "global").strip() or "global"
+    host = "aiplatform.googleapis.com" if loc == "global" else f"{loc}-aiplatform.googleapis.com"
+    return f"https://{host}/v1/projects/{project_id}/locations/{loc}/publishers/meta/v1/responses"
+
+
+def _openai_to_responses_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate an OpenAI chat/completions payload to the Vertex Meta Responses API format."""
+    instructions_parts: list[str] = []
+    input_items: list[dict[str, Any]] = []
+
+    for msg in payload.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        content = msg.get("content")
+
+        if role == "system":
+            if isinstance(content, str) and content.strip():
+                instructions_parts.append(content)
+            elif isinstance(content, list):
+                for p in content:
+                    if isinstance(p, dict) and p.get("text"):
+                        instructions_parts.append(str(p["text"]))
+            continue
+
+        if role == "tool":
+            input_items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": str(msg.get("tool_call_id") or "call_0"),
+                    "output": str(content or ""),
+                }
+            )
+            continue
+
+        if role == "assistant":
+            if isinstance(content, str) and content:
+                input_items.append({"role": "assistant", "content": content})
+            elif isinstance(content, list):
+                text_out = "".join(
+                    str(p.get("text") or "")
+                    for p in content
+                    if isinstance(p, dict) and p.get("text")
+                )
+                if text_out:
+                    input_items.append({"role": "assistant", "content": text_out})
+            for idx, tc in enumerate(msg.get("tool_calls") or []):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                args = fn.get("arguments")
+                if not isinstance(args, str):
+                    args = json.dumps(args or {})
+                input_items.append(
+                    {
+                        "type": "function_call",
+                        "call_id": str(tc.get("id") or f"call_{idx}"),
+                        "name": str(fn.get("name") or ""),
+                        "arguments": args,
+                    }
+                )
+            continue
+
+        if role == "user":
+            if isinstance(content, str):
+                input_items.append({"role": "user", "content": content})
+            elif isinstance(content, list):
+                parts: list[dict[str, Any]] = []
+                for p in content:
+                    if isinstance(p, str) and p:
+                        parts.append({"type": "input_text", "text": p})
+                    elif isinstance(p, dict):
+                        ptype = p.get("type")
+                        if ptype == "text" or ("text" in p and ptype != "image_url"):
+                            txt = str(p.get("text") or "")
+                            if txt:
+                                parts.append({"type": "input_text", "text": txt})
+                        elif ptype == "image_url" or "image_url" in p:
+                            img = p.get("image_url")
+                            url = img.get("url") if isinstance(img, dict) else str(img or "")
+                            if url:
+                                parts.append({"type": "input_image", "image_url": url})
+                if parts:
+                    input_items.append({"role": "user", "content": parts})
+
+    body: dict[str, Any] = {
+        "model": str(payload.get("model") or ""),
+        "input": input_items,
+        "store": False,
+    }
+    if instructions_parts:
+        body["instructions"] = "\n\n".join(instructions_parts)
+    max_out = payload.get("max_completion_tokens") or payload.get("max_tokens")
+    if max_out is not None:
+        body["max_output_tokens"] = int(max_out)
+    if payload.get("temperature") is not None:
+        body["temperature"] = payload["temperature"]
+    if payload.get("top_p") is not None:
+        body["top_p"] = payload["top_p"]
+    effort = payload.get("reasoning_effort")
+    if effort in ("low", "medium", "high"):
+        body["reasoning"] = {"effort": effort}
+
+    if payload.get("tools"):
+        resp_tools = []
+        for t in payload["tools"]:
+            if not isinstance(t, dict) or t.get("type") != "function":
+                continue
+            fn = t.get("function") or {}
+            resp_tools.append(
+                {
+                    "type": "function",
+                    "name": str(fn.get("name") or ""),
+                    "description": str(fn.get("description") or ""),
+                    "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                }
+            )
+        if resp_tools:
+            body["tools"] = resp_tools
+
+    return body
+
+
+def _responses_to_openai_response(data: dict[str, Any], model_id: str) -> dict[str, Any]:
+    """Translate a Vertex Meta Responses API object into OpenAI chat/completions shape."""
+    text_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+
+    for item in data.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype == "message":
+            for blk in item.get("content") or []:
+                if isinstance(blk, dict) and blk.get("type") in ("output_text", "text"):
+                    text_parts.append(str(blk.get("text") or ""))
+        elif itype == "function_call":
+            args = item.get("arguments")
+            if not isinstance(args, str):
+                args = json.dumps(args or {})
+            tool_calls.append(
+                {
+                    "id": str(item.get("call_id") or item.get("id") or f"call_{len(tool_calls)}"),
+                    "type": "function",
+                    "function": {
+                        "name": str(item.get("name") or ""),
+                        "arguments": args,
+                    },
+                }
+            )
+
+    if not text_parts and isinstance(data.get("output_text"), str):
+        text_parts.append(data["output_text"])
+
+    status = str(data.get("status") or "")
+    inc = data.get("incomplete_details") or {}
+    if tool_calls:
+        finish_reason = "tool_calls"
+    elif status == "incomplete" and inc.get("reason") == "max_output_tokens":
+        finish_reason = "length"
+    else:
+        finish_reason = "stop"
+
+    message: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts)}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+
+    usage = data.get("usage") or {}
+    in_tokens = int(usage.get("input_tokens") or 0)
+    out_tokens = int(usage.get("output_tokens") or 0)
+    in_details = usage.get("input_tokens_details") or {}
+    cached_tokens = int(in_details.get("cached_tokens") or 0) if isinstance(in_details, dict) else 0
+
+    return {
+        "id": data.get("id") or "",
+        "model": model_id,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "usage": {
+            "prompt_tokens": in_tokens,
+            "completion_tokens": out_tokens,
+            "prompt_tokens_details": {"cached_tokens": cached_tokens},
+        },
+    }
+
+
+def _refresh_vertex_token_sync() -> str:
+    """Resolve and refresh ADC token synchronously (called via asyncio.to_thread)."""
+    global _vertex_credentials
+    import google.auth
+    from google.auth.transport.requests import Request
+
+    if _vertex_credentials is None:
+        creds, _ = google.auth.default(scopes=list(_VERTEX_SCOPES))
+        _vertex_credentials = creds
+    if not _vertex_credentials.valid or not _vertex_credentials.token:
+        _vertex_credentials.refresh(Request())
+    if not _vertex_credentials.token:
+        raise RuntimeError("ADC returned an empty access token for Agent Platform (Vertex).")
+    return str(_vertex_credentials.token)
+
+
+async def _get_vertex_access_token() -> str:
+    """Return a valid ADC OAuth2 bearer token without blocking the asyncio event loop."""
+    global _vertex_auth_lock
+    if _vertex_credentials is not None and _vertex_credentials.valid and _vertex_credentials.token:
+        return str(_vertex_credentials.token)
+    if _vertex_auth_lock is None:
+        _vertex_auth_lock = asyncio.Lock()
+    async with _vertex_auth_lock:
+        if (
+            _vertex_credentials is not None
+            and _vertex_credentials.valid
+            and _vertex_credentials.token
+        ):
+            return str(_vertex_credentials.token)
+        return await asyncio.to_thread(_refresh_vertex_token_sync)
+
+
+PROVIDERS: dict[str, dict[str, Any]] = {
     "groq": {
         "url": "https://api.groq.com/openai/v1/chat/completions",
         "api_key": config.GROQ_API_KEY,
     },
     "pollinations": {
         "url": "https://gen.pollinations.ai/v1/chat/completions",
-        "image_url": "https://gen.pollinations.ai/image",
+        "image_url": "https://gen.pollinations.ai/v1/images/generations",
+        "audio_url": "https://gen.pollinations.ai/v1/audio/speech",
+        "transcribe_url": "https://gen.pollinations.ai/v1/audio/transcriptions",
+        "decisions_url": "https://gen.pollinations.ai/alpha/decisions",
         "api_key": config.POLLINATIONS_API_KEY,
     },
     "google": {
         "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         "api_key": config.GOOGLE_API_KEY,
     },
+    "vertex": {
+        "url": _build_vertex_url(
+            getattr(config, "VERTEX_PROJECT_ID", ""),
+            getattr(config, "VERTEX_LOCATION", "global"),
+        ),
+        "project_id": getattr(config, "VERTEX_PROJECT_ID", ""),
+        "location": getattr(config, "VERTEX_LOCATION", "global"),
+        "auth": "adc",
+    },
+    "vertex_meta": {
+        "url": _build_vertex_meta_url(
+            getattr(config, "VERTEX_PROJECT_ID", ""),
+            getattr(config, "VERTEX_LOCATION", "global"),
+        ),
+        "project_id": getattr(config, "VERTEX_PROJECT_ID", ""),
+        "location": getattr(config, "VERTEX_LOCATION", "global"),
+        "auth": "adc",
+        "protocol": "meta_responses",
+    },
 }
 
-# ── Image Model Registry ──────────────────────────────────────────────────────
-IMAGE_MODELS: dict = {
-    "dreamshaper": {
-        "id": "dreamshaper",
-        "disp": "DreamShaper 8 LCM",
-        "routable": True,
-        "router_info": "Default. Ultra-fast, Ultra-low-cost image generation.",
-    },
-    "flux": {
-        "id": "flux",
-        "disp": "Flux Schnell",
-        "routable": False,
-        "router_info": "Legacy model; very fast but may not be coherent. Bad for text.",
-    },
-    "zimage": {
-        "id": "zimage",
-        "disp": "Z-Image Turbo",
-        "routable": False,
-        "router_info": "Fast and versatile model. Good for all-around use cases. Has a decent sense of text, but not great.",
-    },
-    "gptimage": {
-        "id": "gptimage",
-        "disp": "GPT Image 1 Mini",
-        "routable": False,
-        "router_info": "DALL-E style model. Good for artistic, stylized, and creative concepts. High consistency.",
-    },
-    "gpt-image-2": {
-        "id": "gpt-image-2",
-        "disp": "GPT Image 2",
-        "routable": False,
-        "router_info": "The most powerful image model.",
-    },
-    "klein": {
-        "id": "klein",
-        "disp": "FLUX.2 Klein 4B",
-        "routable": False,
-        "router_info": "Minimalist and clean aesthetic. Good for logos, icons, and simple designs.",
-    },
-    "kontext": {
-        "id": "kontext",
-        "disp": "FLUX.1 Kontext",
-        "routable": False,
-        "router_info": "Experimental model. Best for abstract and conceptual art. Bad for text.",
-    },
-}
-# ── Model Registry ────────────────────────────────────────────────────────────
-# Fields:
-#   id               – Exact model ID sent to the API
-#   disp             – Human-readable display name (settings UI)
-#   provider         – Key in PROVIDERS
-#   vision           – Accepts image_url in messages
-#   reasoning_effort – Accepts reasoning_effort param
-#   tools            – Accepts tools / tool_choice params
-#   response_format  – Accepts response_format param
-#   routable         – Eligible for automatic model routing
-#   extra_params     – Extra payload fields always injected for this model
-MODELS: dict = {
-    # ── Groq ─────────────────────────────────────────────────────────────────
-    "gpt-oss-20b": {
-        "id": "openai/gpt-oss-20b",
-        "disp": "GPT OSS 20B",
-        "provider": "groq",
-        "vision": False,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Low-Medium weight. Features Chain-of-Thought (CoT) reasoning. Good for intermediate complexity and multi-step problem solving. Can think and use tools.",
-    },
-    "gpt-oss-120b": {
-        "id": "openai/gpt-oss-120b",
-        "disp": "GPT OSS 120B",
-        "provider": "groq",
-        "vision": False,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Medium-High weight. Advanced complexity, native tool calling, and extended CoT. Ideal for agentic workflows. Can think and use tools.",
-    },
-    "qwen3.8-27b": {
-        "id": "qwen/qwen3.8-27b",
-        "disp": "Qwen3.8 27B",
-        "provider": "groq",
-        "vision": True,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Medium-High weight. Alibaba's best open source model. Fast, cheap, and versatile. Can see, think, and use tools.",
-    },
-    # ── Pollinations ──────────────────────────────────────────────────────────
-    "llama3.1-8b": {
-        "id": "community/ZapGaming/llama3.1-8b-xturbo",
-        "disp": "Llama 3.1 8B",
-        "provider": "pollinations",
-        "vision": False,
-        "reasoning_effort": False,
-        "tools": False,
-        "response_format": False,
-        "routable": True,
-        "router_info": "Lowest weight. 1K+ tokens per second. Extremely useless at everything except pretending to chat",
-    },
-    "muse-glimmer": {
-        "id": "vendouple/muse-glimmer-30b:free",
-        "disp": "Muse Glimmer",
-        "provider": "pollinations",
-        "vision": True,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": False,
-        "routable": True,
-        "router_info": "Lowest weight. Meta's open-weight agentic model. Can see, think, and use tools.",
-    },
-    "ministral-3-14b": {
-        "id": "mikl-shortcuts/ministral-3",
-        "disp": "Ministral 3 14B",
-        "provider": "pollinations",
-        "vision": True,
-        "reasoning_effort": False,
-        "tools": False,
-        "response_format": False,
-        "routable": True,
-        "router_info": "Lowest weight. Mistral's open-source lightweight model. Decent all-rounder. Can see.",
-    },
-    "gemini-2.5-flash": {
-        "id": "community/AkshayCoder48/gemini-2.5-flash",
-        "disp": "Gemini 2.5 Flash",
-        "provider": "pollinations",
-        "vision": False,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": False,
-        "routable": True,
-        "router_info": "Lowest weight. Google's legacy Flash model. Optimized for conversation. Can think and use tools.",
-    },
-    "gpt-4o": {
-        "id": "community/AkshayCoder48/gpt-4o-latest",
-        "disp": "GPT-4o",
-        "provider": "pollinations",
-        "vision": False,
-        "reasoning_effort": False,
-        "tools": True,
-        "response_format": False,
-        "routable": True,
-        "router_info": "Lowest weight. The all-round workhorse for chat, writing and coding. Can use tools.",
-    },
-    "deepseek-v3": {
-        "id": "community/AkshayCoder48/deepseek-v3",
-        "disp": "Deepseek V3",
-        "provider": "pollinations",
-        "vision": False,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": False,
-        "routable": True,
-        "router_info": "Lowest weight. Efficient 685B MoE workhorse for chat, coding, and tool use. Can think and use tools.",
-    },
-    "step-3.7-flash": {
-        "id": "community/AkshayCoder48/step-3.7-flash",
-        "disp": "Step 3.7 Flash",
-        "provider": "pollinations",
-        "vision": False,
-        "reasoning_effort": False,
-        "tools": True,
-        "response_format": False,
-        "routable": True,
-        "router_info": "Lowest weight. Fast StepFun model for high-volume chat and tool-calling workloads. No refusals on creative or edgy prompts. Can use tools.",
-    },
-    "laguna-s2.1": {
-        "id": "YoannDev90/poolside-laguna-s-2.1:free",
-        "disp": "Laguna S 2.1",
-        "provider": "pollinations",
-        "vision": False,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": False,
-        "routable": True,
-        "router_info": "Lowest weight. Poolside's open-source lightweight model. Optimized for conversation. Can think and use tools.",
-    },
-    "nemotron-3.5-lightning": {
-        "id": "nemotron-3.5-lightning",
-        "disp": "Nemotron 3.5 Lightning",
-        "provider": "pollinations",
-        "vision": False,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": False,
-        "routable": True,
-        "router_info": "Low weight. Fast open-weight reasoning for high-volume agent tasks, tool use and structured output. Can use tools.",
-    },
-    "gpt-5.4-nano": {
-        "id": "openai",
-        "disp": "GPT-5.4 Nano",
-        "provider": "pollinations",
-        "vision": True,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Low weight. Efficient and reliable model for general tasks. Can see, think, and use tools.",
-    },
-    "glm-5.3-flash": {
-        "id": "z-ai/glm-5.3-flash",
-        "disp": "GLM 5.3 Flash",
-        "provider": "pollinations",
-        "vision": True,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Low weight. Zhipu's lightweight flagship designed for coding and agentic tasks. Can see, think, and use tools.",
-    },
-    "deepseek-v4.1-flash": {
-        "id": "deepseek/deepseek-v4.1-flash",
-        "disp": "Deepseek V4.1 Flash",
-        "provider": "pollinations",
-        "vision": True,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Low-medium weight. Frontier reasoning & coding. Can see, think, and use tools.",
-    },
-    "gpt-6-luna": {
-        "id": "gpt-6-luna",
-        "disp": "GPT-6 Luna",
-        "provider": "pollinations",
-        "vision": True,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Low-medium weight. Well-rounded, cheap and fast model with good agentic capabilities. Can see, think, and use tools.",
-    },
-    "grok": {
-        "id": "community/voodoohop/airforce-grok-4-fast",
-        "disp": "Grok 4 Fast",
-        "provider": "pollinations",
-        "vision": True,
-        "reasoning_effort": False,
-        "tools": False,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Low-medium weight. Edgy, low refusal rate. Not really for serious tasks; more for creative and writing tasks.",
-    },
-    # ── Google AI Studio ──────────────────────────────────────────────────────
-    "gemma-4-26b-a4b-it": {
-        "id": "gemma-4-26b-a4b-it",
-        "disp": "Gemma 4 26B A4B IT",
-        "provider": "google",
-        "vision": True,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Low weight. A Mixture-of-Experts model that activates only 4B parameters per inference, delivering high-performance reasoning with a fraction of the memory cost — ideal for cost-efficient, high-throughput server deployments. Can see, think, and use tools.",
-    },
-    "gemma-4-31b-it": {
-        "id": "gemma-4-31b-it",
-        "disp": "Gemma 4 31B IT",
-        "provider": "google",
-        "vision": True,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Low weight. Google DeepMind's flagship open-weight dense model, purpose-built for maximum quality in data center environments with a 256K context window and advanced long-context architecture. Can see, think, and use tools.",
-    },
-    "gemini-3.5-flash-lite": {
-        "id": "gemini-3.5-flash-lite",
-        "disp": "Gemini 3.5 Flash Lite",
-        "provider": "google",
-        "vision": True,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "Low-medium weight. Ultra-lightweight and extremely fast, optimized for high-volume agentic tasks, translation, and simple data processing. Can see, think, and use tools.",
-    },
-    "gemini-3.8-flash": {
-        "id": "gemini-3.8-flash",
-        "disp": "Gemini 3.8 Flash",
-        "provider": "google",
-        "vision": True,
-        "reasoning_effort": True,
-        "tools": True,
-        "response_format": True,
-        "routable": True,
-        "router_info": "High weight. Google's most intelligent model for sustained frontier performance in agentic and coding tasks. Can see, think, and use tools.",
-    },
-}
+# Live-updated registry views (mutated in-place by catalog.refresh()).
+MODELS: dict[str, dict[str, Any]] = catalog.models
+IMAGE_MODELS: dict[str, dict[str, Any]] = catalog.image_models
+AUDIO_MODELS: dict[str, dict[str, Any]] = catalog.audio_models
+DECISION_MODELS: dict[str, dict[str, Any]] = catalog.decision_models
+
 
 # ── Payload Sanitizer ─────────────────────────────────────────────────────────
 _CAPABILITY_FIELDS = {
@@ -336,30 +373,70 @@ _CAPABILITY_FIELDS = {
     "response_format": "response_format",
 }
 
+_OPTIONAL_SUPPORTED_PARAMS = (
+    "temperature",
+    "top_p",
+    "reasoning_effort",
+    "response_format",
+    "tools",
+    "tool_choice",
+    "max_completion_tokens",
+)
+
+
+def _extract_usage_tokens(resp: dict[str, Any]) -> tuple[int, int, int]:
+    usage = resp.get("usage") if isinstance(resp, dict) else None
+    if not isinstance(usage, dict):
+        return 0, 0, 0
+    prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    details = usage.get("prompt_tokens_details") or {}
+    cached_tokens = int(
+        (details.get("cached_tokens") if isinstance(details, dict) else 0)
+        or usage.get("cached_tokens")
+        or 0
+    )
+    return prompt_tokens, completion_tokens, cached_tokens
+
+
+def _payload_has_images(payload: dict[str, Any]) -> bool:
+    for msg in payload.get("messages") or []:
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            for part in msg["content"]:
+                if isinstance(part, dict) and (
+                    part.get("type") == "image_url" or "image_url" in part
+                ):
+                    return True
+    return False
+
 
 def sanitize_payload(payload: dict, caps: dict) -> dict:
-    """
-    Returns a clean copy of payload with unsupported fields stripped based on
-    the capability flags in `caps`. `caps` mirrors a MODELS entry or an ad-hoc
-    dict with boolean capability keys.
-    """
+    """Return a clean copy of payload with unsupported fields and multimodal parts stripped."""
     clean = dict(payload)
 
     if "id" in caps:
         clean["model"] = caps["id"]
 
-    # apply extra_params first (they are always valid for this model)
     for k, v in caps.get("extra_params", {}).items():
         clean.setdefault(k, v)
 
-    # strip fields the model doesn't support
     for cap_key, payload_key in _CAPABILITY_FIELDS.items():
         if not caps.get(cap_key, False):
             clean.pop(payload_key, None)
             if payload_key == "tools":
                 clean.pop("tool_choice", None)
 
-    # never force json_object mode when using native tool calling
+    # Honor live Pollinations supported_parameters metadata when available.
+    supported_params = caps.get("supported_parameters")
+    if supported_params:
+        supported_set = set(supported_params)
+        for param_key in _OPTIONAL_SUPPORTED_PARAMS:
+            if param_key in clean and param_key not in supported_set:
+                if param_key == "max_completion_tokens" and "max_tokens" in supported_set:
+                    clean["max_tokens"] = clean.pop("max_completion_tokens")
+                else:
+                    clean.pop(param_key, None)
+
     if clean.get("tools"):
         clean.pop("response_format", None)
 
@@ -367,12 +444,12 @@ def sanitize_payload(payload: dict, caps: dict) -> dict:
         clean.pop("reasoning_effort", None)
 
     if (
-        clean.get("model") in ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+        clean.get("model")
+        in ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "mistralai/mistral-large-4"]
         and clean.get("reasoning_effort") == "none"
     ):
         clean.pop("reasoning_effort", None)
 
-    # sanitize message history based on tool & vision capability
     if "messages" in clean and isinstance(clean["messages"], list):
         sanitized_messages = []
         supports_tools = caps.get("tools", False)
@@ -409,10 +486,11 @@ def sanitize_payload(payload: dict, caps: dict) -> dict:
                 msg_copy["content"] = "\n".join(text_pieces) if text_pieces else ""
 
             if not supports_tools:
-                # if model doesn't support tools, convert tool output messages to user role
                 if role == "tool":
                     tool_name = msg_copy.get("name", "tool")
-                    tool_content = msg_copy.get("content", "")
+                    tool_content = wrap_untrusted_tool_output(
+                        tool_name, str(msg_copy.get("content", ""))
+                    )
                     sanitized_messages.append(
                         {
                             "role": "user",
@@ -421,7 +499,6 @@ def sanitize_payload(payload: dict, caps: dict) -> dict:
                     )
                     continue
                 elif role == "assistant" and "tool_calls" in msg_copy:
-                    # strip tool_calls and put example text if content is empty
                     calls = msg_copy.pop("tool_calls", [])
                     if not msg_copy.get("content"):
                         names = ", ".join(
@@ -440,11 +517,11 @@ def sanitize_payload(payload: dict, caps: dict) -> dict:
 
 
 # ── Global HTTP Session ───────────────────────────────────────────────────────
-_session: Optional[aiohttp.ClientSession] = None
+_session: aiohttp.ClientSession | None = None
 
 
 async def get_session() -> aiohttp.ClientSession:
-    """Get the shared, global aiohttp.ClientSession."""
+    """Return the shared aiohttp.ClientSession."""
     global _session
     if _session is None or _session.closed:
         _session = aiohttp.ClientSession()
@@ -459,98 +536,280 @@ async def close_session():
     _session = None
 
 
+async def refresh_catalog(timeout: int = 15) -> bool:
+    """Refresh the live Pollinations model catalog using the shared HTTP session."""
+    session = await get_session()
+    return await catalog.refresh(session=session, timeout=timeout)
+
+
 # ── Low-level HTTP ────────────────────────────────────────────────────────────
-async def _post(provider_key: str, payload: dict, timeout: int = 20):
-    """Single POST to a provider. Raises on HTTP/connection errors."""
+async def _post(
+    provider_key: str,
+    payload: dict,
+    timeout: float = DEFAULT_PROVIDER_TIMEOUT,
+    extra_headers: dict[str, str] | None = None,
+    url_override: str | None = None,
+):
+    """Single POST to a provider. Raises ProviderClientError on 4xx."""
     cfg = PROVIDERS[provider_key]
     headers = {
         "Content-Type": "application/json",
     }
-    if cfg.get("api_key"):
+    if cfg.get("auth") == "adc":
+        if not cfg.get("project_id"):
+            raise RuntimeError("VERTEX_PROJECT_ID is not configured.")
+        token = await _get_vertex_access_token()
+        headers["Authorization"] = f"Bearer {token}"
+    elif cfg.get("api_key"):
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
+    if extra_headers:
+        headers.update(extra_headers)
 
     session = await get_session()
+    protocol = cfg.get("protocol")
+    model_id = str(payload.get("model") or "")
+    target_url = url_override or cfg["url"]
+    if protocol == "meta_responses":
+        request_body = _openai_to_responses_payload(payload)
+    else:
+        request_body = payload
+
     async with session.post(
-        cfg["url"], headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=timeout)
+        target_url, headers=headers, json=request_body, timeout=aiohttp.ClientTimeout(total=timeout)
     ) as resp:
         if 400 <= resp.status < 500:
             body = await resp.text()
-            raise ProviderClientError(resp.status, body)
+            raise _parse_client_error(resp.status, body, headers=resp.headers)
         resp.raise_for_status()
-        return await resp.json()
+        data = await resp.json()
+        if protocol == "meta_responses":
+            return _responses_to_openai_response(data, model_id)
+        return data
 
 
-# ── User-facing Call ────────────────────────────────────────────────────
-FALLBACK_MODEL_KEY = "llama3.1-8b"
-
-
-async def call_provider(model_key: str, payload: dict, retries: int = 2) -> tuple:
+# ── User-facing Call ──────────────────────────────────────────────────────────
+async def call_provider(
+    model_key: str,
+    payload: dict,
+    retries: int = 2,
+    *,
+    feature: str = "chat",
+    user_id: str | None = None,
+    timeout: float | None = None,
+) -> tuple:
     """
-    call the provider for `model_key` with retry and fallback logic.
-    supports a 3-stage fallback flow:
-      1. normal payload (sanitized) for the selected model.
-      2. if 4xx error occurs, retry immediately with stripped custom parameters (no temperature, top_p, reasoning_effort, max_completion_tokens).
-      3. if that also fails, fallback to FALLBACK_MODEL_KEY
-    returns (response_json, model_id_used)
+    Call the provider for `model_key` with health-aware retry and fallback logic:
+      1. Normal sanitized payload for the selected healthy model.
+      2. On 400/parameter error, retry once with stripped optional parameters.
+      3. On failure (or 402 budget / down health), walk healthy fallback chain.
+    Returns (response_json, model_id_used).
     """
-    model_info = MODELS.get(model_key, MODELS[FALLBACK_MODEL_KEY])
+    resolved_key = catalog.resolve_text_key(model_key) or FALLBACK_MODEL_KEY
+    model_info = MODELS.get(resolved_key, MODELS[FALLBACK_MODEL_KEY])
     provider_key = model_info["provider"]
-    clean = sanitize_payload(payload, model_info)
+    has_images = _payload_has_images(payload)
+    has_tools = bool(payload.get("tools"))
+    start_ts = time.perf_counter()
 
-    # stage 1 - normal
-    for attempt in range(retries):
-        try:
-            resp = await _post(provider_key, clean)
-            return resp, model_info["id"]
-        except ProviderClientError as pce:
-            print(
-                f"[Provider] 4xx Client Error ({pce.status}) on attempt {attempt + 1}/{retries} "
-                f"for {model_info['id']} ({provider_key}): {pce.message}"
-            )
-            break
-        except Exception as e:
-            print(
-                f"[Provider] Attempt {attempt + 1}/{retries} failed "
-                f"for {model_info['id']} ({provider_key}): {e}"
-            )
-            if attempt < retries - 1:
-                await asyncio.sleep(2 + attempt * 2)
-            else:
-                break
-
-    # stage 2 - no params
-    print(f"[Provider] Retrying {model_info['id']} with stripped parameters...")
-    stripped_payload = dict(payload)
-    for k in ["temperature", "top_p", "reasoning_effort", "max_completion_tokens"]:
-        stripped_payload.pop(k, None)
-    clean_stripped = sanitize_payload(stripped_payload, model_info)
-    try:
-        resp = await _post(provider_key, clean_stripped)
-        return resp, model_info["id"]
-    except Exception as e:
-        print(f"[Provider] Stripped parameters retry failed for {model_info['id']}: {e}")
-
-    # stage 3 - fallback
-    fallback = MODELS[FALLBACK_MODEL_KEY]
-    print(f"⚠️ All stages failed. Falling back to {fallback['id']}")
-    fallback_payload = sanitize_payload(
-        {
-            "messages": payload.get("messages", []),
-            "temperature": 0.7,
-            "top_p": 0.4,
-            "max_completion_tokens": 1000,
-        },
-        fallback,
+    ctx_timeout = current_request_timeout.get()
+    req_timeout = max(
+        5.0,
+        float(
+            timeout
+            if timeout is not None
+            else (ctx_timeout if ctx_timeout is not None else DEFAULT_PROVIDER_TIMEOUT)
+        ),
     )
-    try:
-        resp = await _post(fallback["provider"], fallback_payload)
-        return resp, fallback["id"]
-    except Exception as e:
-        print(f"[Provider] Fallback also failed: {e}")
-        raise
+
+    skip_primary = not is_model_healthy(model_info)
+    skip_stage2 = False
+    last_error_code: str | None = None
+    vertex_capped: bool | None = None
+    allow_metered = True
+    effective_uid = user_id if user_id is not None else current_usage_user_id.get()
+
+    if not skip_primary and model_info.get("access_tier") not in ("free", "external"):
+        user_allowed, q_status = await compute_quota.can_use_metered(effective_uid)
+        if not user_allowed:
+            print(
+                f"[Provider] User {effective_uid} exhausted {q_status.get('limiting_window')} "
+                f"compute quota for {model_info['id']}; falling back to free model."
+            )
+            skip_primary = True
+            allow_metered = False
+            last_error_code = "USER_QUOTA_EXHAUSTED"
+
+    if not skip_primary and provider_key in _VERTEX_PROVIDERS:
+        vertex_status = await usage_tracker.get_vertex_monthly_status()
+        vertex_capped = bool(vertex_status["capped"])
+        if vertex_capped:
+            print(
+                f"[Provider] Vertex monthly cap (${vertex_status['cap_usd']:.2f}) reached "
+                f"(${vertex_status['spend_usd']:.4f} spent); falling back to free model."
+            )
+            skip_primary = True
+            last_error_code = "VERTEX_CAP_REACHED"
+
+    if skip_primary:
+        if last_error_code not in ("VERTEX_CAP_REACHED", "USER_QUOTA_EXHAUSTED"):
+            print(f"[Provider] Skipping unhealthy model {model_info['id']}; using fallback chain.")
+    else:
+        clean = sanitize_payload(payload, model_info)
+
+        # Stage 1 - normal
+        for attempt in range(retries):
+            attempt_start = time.perf_counter()
+            try:
+                resp = await _post(provider_key, clean, timeout=req_timeout)
+                pt, ct, cached = _extract_usage_tokens(resp)
+                await usage_tracker.record(
+                    feature=feature,
+                    provider=provider_key,
+                    model_id=model_info["id"],
+                    user_id=user_id,
+                    prompt_tokens=pt,
+                    completion_tokens=ct,
+                    cached_tokens=cached,
+                    latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                    status="ok",
+                    entry=model_info,
+                )
+                return resp, model_info["id"]
+            except ProviderClientError as pce:
+                last_error_code = pce.error_code or f"HTTP_{pce.status}"
+                print(
+                    f"[Provider] 4xx Client Error ({pce.status}/{last_error_code}) "
+                    f"on attempt {attempt + 1}/{retries} for {model_info['id']} "
+                    f"({provider_key}): {pce.message}"
+                )
+                if pce.status == 429 and attempt < retries - 1:
+                    await asyncio.sleep(min(pce.retry_after or (2.0 + attempt * 2), 5.0))
+                    continue
+                if pce.status in (402, 422):
+                    skip_stage2 = True
+                break
+            except Exception as e:
+                last_error_code = type(e).__name__
+                print(
+                    f"[Provider] Attempt {attempt + 1}/{retries} failed "
+                    f"for {model_info['id']} ({provider_key}): {e}"
+                )
+                if (
+                    isinstance(e, (TimeoutError, asyncio.TimeoutError))
+                    and (time.perf_counter() - attempt_start) >= req_timeout * 0.8
+                ):
+                    # Avoid burning another full timeout window on an already-hung upstream model.
+                    skip_stage2 = True
+                    break
+                if attempt < retries - 1:
+                    await asyncio.sleep(2 + attempt * 2)
+                else:
+                    break
+
+        # Stage 2 - stripped parameters
+        if not skip_stage2:
+            print(f"[Provider] Retrying {model_info['id']} with stripped parameters...")
+            stripped_payload = dict(payload)
+            for k in ["temperature", "top_p", "reasoning_effort", "max_completion_tokens"]:
+                stripped_payload.pop(k, None)
+            clean_stripped = sanitize_payload(stripped_payload, model_info)
+            try:
+                resp = await _post(provider_key, clean_stripped, timeout=req_timeout)
+                pt, ct, cached = _extract_usage_tokens(resp)
+                await usage_tracker.record(
+                    feature=feature,
+                    provider=provider_key,
+                    model_id=model_info["id"],
+                    user_id=user_id,
+                    prompt_tokens=pt,
+                    completion_tokens=ct,
+                    cached_tokens=cached,
+                    latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                    status="ok",
+                    entry=model_info,
+                )
+                return resp, model_info["id"]
+            except Exception as e:
+                last_error_code = (
+                    e.error_code
+                    if isinstance(e, ProviderClientError) and e.error_code
+                    else type(e).__name__
+                )
+                print(f"[Provider] Stripped parameters retry failed for {model_info['id']}: {e}")
+
+    # Stage 3 - health-ordered fallback chain
+    if vertex_capped is None:
+        vertex_capped = await usage_tracker.is_vertex_capped()
+    if allow_metered and effective_uid is not None:
+        allow_metered, _ = await compute_quota.can_use_metered(effective_uid)
+    fallback_keys = catalog.get_fallback_chain(
+        exclude_key=resolved_key,
+        require_vision=has_images,
+        require_tools=has_tools,
+        allow_vertex=(not vertex_capped) and allow_metered,
+        allow_metered=allow_metered,
+    )
+    if not fallback_keys:
+        fallback_keys = [FALLBACK_MODEL_KEY]
+
+    last_exc: Exception | None = None
+    for fb_key in fallback_keys[:3]:
+        fallback = MODELS[fb_key]
+        if fallback.get("provider") in _VERTEX_PROVIDERS and (vertex_capped or not allow_metered):
+            continue
+        if not allow_metered and fallback.get("access_tier") not in ("free", "external"):
+            continue
+        print(f"⚠️ All stages failed. Falling back to {fallback['id']}")
+        raw_fallback: dict[str, Any] = {
+            "messages": payload.get("messages", []),
+            "temperature": payload.get("temperature", 0.7),
+            "top_p": payload.get("top_p", 1.0),
+            "max_completion_tokens": payload.get(
+                "max_completion_tokens", DEFAULT_MAX_COMPLETION_TOKENS
+            ),
+        }
+        if has_tools and fallback.get("tools"):
+            raw_fallback["tools"] = payload["tools"]
+            if "tool_choice" in payload:
+                raw_fallback["tool_choice"] = payload["tool_choice"]
+        fallback_payload = sanitize_payload(raw_fallback, fallback)
+        try:
+            resp = await _post(fallback["provider"], fallback_payload, timeout=req_timeout)
+            pt, ct, cached = _extract_usage_tokens(resp)
+            await usage_tracker.record(
+                feature=feature,
+                provider=fallback["provider"],
+                model_id=fallback["id"],
+                user_id=user_id,
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cached,
+                latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                status="fallback",
+                error_code=last_error_code,
+                entry=fallback,
+            )
+            return resp, fallback["id"]
+        except Exception as e:
+            last_exc = e
+            print(f"[Provider] Fallback {fallback['id']} failed: {e}")
+
+    await usage_tracker.record(
+        feature=feature,
+        provider=provider_key,
+        model_id=model_info["id"],
+        user_id=user_id,
+        latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+        status="error",
+        error_code=last_error_code or (type(last_exc).__name__ if last_exc else "ERROR"),
+        entry=model_info,
+    )
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"All provider stages failed for {model_info['id']}")
 
 
-# ── Internal Call ────────────────────────────────────
+# ── Internal Call ─────────────────────────────────────────────────────────────
 async def call_model_direct(
     provider_key: str,
     model_id: str,
@@ -558,17 +817,15 @@ async def call_model_direct(
     caps: dict = None,
     timeout: int = 20,
     retries: int = 2,
+    *,
+    feature: str = "direct",
+    user_id: str | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict:
-    """
-    direct provider call for internal infrastructure models (router, agentic
-    planner, safeguard) that are not in the user-facing MODELS registry.
-    `caps` is an optional capability dict for payload sanitization.
-    returns the raw response JSON. raises on total failure
-    """
+    """Direct provider call for internal infrastructure models (router, safeguard)."""
     clean = dict(payload)
     clean["model"] = model_id
     if caps:
-        # merge extra_params and strip unsupported fields
         for k, v in caps.get("extra_params", {}).items():
             clean.setdefault(k, v)
         for cap_key, payload_key in _CAPABILITY_FIELDS.items():
@@ -577,10 +834,35 @@ async def call_model_direct(
                 if payload_key == "tools":
                     clean.pop("tool_choice", None)
 
+    start_ts = time.perf_counter()
     last_exc = None
     for attempt in range(retries):
         try:
-            return await _post(provider_key, clean, timeout=timeout)
+            resp = await _post(provider_key, clean, timeout=timeout, extra_headers=extra_headers)
+            pt, ct, cached = _extract_usage_tokens(resp)
+            await usage_tracker.record(
+                feature=feature,
+                provider=provider_key,
+                model_id=model_id,
+                user_id=user_id,
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                cached_tokens=cached,
+                latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                status="ok",
+            )
+            return resp
+        except ProviderClientError as pce:
+            last_exc = pce
+            print(
+                f"[Provider:Direct] Attempt {attempt + 1}/{retries} "
+                f"failed for {model_id} ({provider_key}): {pce}"
+            )
+            if pce.status == 429 and attempt < retries - 1:
+                await asyncio.sleep(min(pce.retry_after or (1.0 + attempt), 5.0))
+                continue
+            if pce.status in (400, 401, 402, 403, 422):
+                break
         except Exception as e:
             last_exc = e
             print(
@@ -590,30 +872,48 @@ async def call_model_direct(
             if attempt < retries - 1:
                 await asyncio.sleep(1 + attempt)
 
+    await usage_tracker.record(
+        feature=feature,
+        provider=provider_key,
+        model_id=model_id,
+        user_id=user_id,
+        latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+        status="error",
+        error_code=(
+            last_exc.error_code
+            if isinstance(last_exc, ProviderClientError) and last_exc.error_code
+            else (type(last_exc).__name__ if last_exc else "ERROR")
+        ),
+    )
     if last_exc is not None:
         raise last_exc
     raise RuntimeError(f"Direct model call failed with 0 retries configured for {model_id}")
 
 
-# ── Streaming Call ──────────────────────────────────────────────────────
-async def call_provider_stream(model_key: str, payload: dict, retries: int = 2):
-    """
-    call the provider for `model_key` and yield text chunks.
-    on 4xx errors, retries with stripped params, then falls back
-    """
-    model_info = MODELS.get(model_key, MODELS[FALLBACK_MODEL_KEY])
+# ── Streaming Call ────────────────────────────────────────────────────────────
+async def call_provider_stream(
+    model_key: str,
+    payload: dict,
+    retries: int = 2,
+    *,
+    feature: str = "chat_stream",
+    user_id: str | None = None,
+):
+    """Call the provider for `model_key` and yield text chunks with health-aware fallback."""
+    resolved_key = catalog.resolve_text_key(model_key) or FALLBACK_MODEL_KEY
+    model_info = MODELS.get(resolved_key, MODELS[FALLBACK_MODEL_KEY])
     provider_key = model_info["provider"]
     clean = sanitize_payload(payload, model_info)
     clean["stream"] = True
 
     cfg = PROVIDERS[provider_key]
-    headers = {
-        "Content-Type": "application/json",
-    }
+    headers = {"Content-Type": "application/json"}
     if cfg.get("api_key"):
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
 
     session = await get_session()
+    start_ts = time.perf_counter()
+    stream_usage = {"prompt": 0, "completion": 0, "cached": 0}
 
     async def consume_stream(response):
         async for line in response.content:
@@ -626,6 +926,11 @@ async def call_provider_stream(model_key: str, payload: dict, retries: int = 2):
                     break
                 try:
                     chunk = json.loads(data_str)
+                    if isinstance(chunk, dict) and chunk.get("usage"):
+                        pt, ct, cached = _extract_usage_tokens(chunk)
+                        stream_usage["prompt"] = max(stream_usage["prompt"], pt)
+                        stream_usage["completion"] = max(stream_usage["completion"], ct)
+                        stream_usage["cached"] = max(stream_usage["cached"], cached)
                     if "choices" in chunk and chunk["choices"]:
                         delta = chunk["choices"][0].get("delta", {})
                         content = delta.get("content", "")
@@ -634,85 +939,126 @@ async def call_provider_stream(model_key: str, payload: dict, retries: int = 2):
                 except json.JSONDecodeError:
                     continue
 
-    # stage 1 - normal
     success = False
     yielded_any = False
-    for attempt in range(retries):
-        try:
-            async with session.post(
-                cfg["url"], headers=headers, json=clean, timeout=aiohttp.ClientTimeout(total=60)
-            ) as resp:
-                if 400 <= resp.status < 500:
-                    body = await resp.text()
-                    raise ProviderClientError(resp.status, body)
-                resp.raise_for_status()
-                async for chunk in consume_stream(resp):
-                    yielded_any = True
-                    yield chunk
-                success = True
-                return
-        except ProviderClientError as pce:
-            print(
-                f"[Provider:Stream] 4xx Client Error ({pce.status}) on attempt {attempt + 1}/{retries}: {pce.message}"
-            )
-            if yielded_any:
-                return
-            break
-        except Exception as e:
-            print(f"[Provider:Stream] Attempt {attempt + 1}/{retries} failed: {e}")
-            if yielded_any:
-                return
-            if attempt < retries - 1:
-                await asyncio.sleep(2 + attempt * 2)
+    skip_primary = not is_model_healthy(model_info)
+    skip_stage2 = False
 
-    # stage 2 - no params
-    if not success and not yielded_any:
-        print(f"[Provider:Stream] Retrying {model_info['id']} with stripped parameters...")
-        stripped_payload = dict(payload)
-        for k in ["temperature", "top_p", "reasoning_effort", "max_completion_tokens"]:
-            stripped_payload.pop(k, None)
-        clean_stripped = sanitize_payload(stripped_payload, model_info)
-        clean_stripped["stream"] = True
-        try:
-            async with session.post(
-                cfg["url"],
-                headers=headers,
-                json=clean_stripped,
-                timeout=aiohttp.ClientTimeout(total=60),
-            ) as resp:
-                if 400 <= resp.status < 500:
-                    body = await resp.text()
-                    raise ProviderClientError(resp.status, body)
-                resp.raise_for_status()
-                async for chunk in consume_stream(resp):
-                    yielded_any = True
-                    yield chunk
-                success = True
-                return
-        except Exception as e:
-            print(f"[Provider:Stream] Stripped parameters retry failed for {model_info['id']}: {e}")
-            if yielded_any:
-                return
+    if not skip_primary:
+        for attempt in range(retries):
+            try:
+                async with session.post(
+                    cfg["url"],
+                    headers=headers,
+                    json=clean,
+                    timeout=aiohttp.ClientTimeout(total=DEFAULT_PROVIDER_TIMEOUT),
+                ) as resp:
+                    if 400 <= resp.status < 500:
+                        body = await resp.text()
+                        raise _parse_client_error(resp.status, body, headers=resp.headers)
+                    resp.raise_for_status()
+                    async for chunk in consume_stream(resp):
+                        yielded_any = True
+                        yield chunk
+                    success = True
+                    await usage_tracker.record(
+                        feature=feature,
+                        provider=provider_key,
+                        model_id=model_info["id"],
+                        user_id=user_id,
+                        prompt_tokens=stream_usage["prompt"],
+                        completion_tokens=stream_usage["completion"],
+                        cached_tokens=stream_usage["cached"],
+                        latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                        status="ok",
+                        entry=model_info,
+                    )
+                    return
+            except ProviderClientError as pce:
+                print(
+                    f"[Provider:Stream] 4xx Client Error ({pce.status}) "
+                    f"on attempt {attempt + 1}/{retries}: {pce.message}"
+                )
+                if yielded_any:
+                    return
+                if pce.status == 429 and attempt < retries - 1:
+                    await asyncio.sleep(min(pce.retry_after or (2.0 + attempt * 2), 5.0))
+                    continue
+                if pce.status in (402, 422):
+                    skip_stage2 = True
+                break
+            except Exception as e:
+                print(f"[Provider:Stream] Attempt {attempt + 1}/{retries} failed: {e}")
+                if yielded_any:
+                    return
+                if attempt < retries - 1:
+                    await asyncio.sleep(2 + attempt * 2)
 
-    # stage 3 - fallback
+        if not success and not yielded_any and not skip_stage2:
+            print(f"[Provider:Stream] Retrying {model_info['id']} with stripped parameters...")
+            stripped_payload = dict(payload)
+            for k in ["temperature", "top_p", "reasoning_effort", "max_completion_tokens"]:
+                stripped_payload.pop(k, None)
+            clean_stripped = sanitize_payload(stripped_payload, model_info)
+            clean_stripped["stream"] = True
+            try:
+                async with session.post(
+                    cfg["url"],
+                    headers=headers,
+                    json=clean_stripped,
+                    timeout=aiohttp.ClientTimeout(total=DEFAULT_PROVIDER_TIMEOUT),
+                ) as resp:
+                    if 400 <= resp.status < 500:
+                        body = await resp.text()
+                        raise _parse_client_error(resp.status, body, headers=resp.headers)
+                    resp.raise_for_status()
+                    async for chunk in consume_stream(resp):
+                        yielded_any = True
+                        yield chunk
+                    success = True
+                    await usage_tracker.record(
+                        feature=feature,
+                        provider=provider_key,
+                        model_id=model_info["id"],
+                        user_id=user_id,
+                        prompt_tokens=stream_usage["prompt"],
+                        completion_tokens=stream_usage["completion"],
+                        cached_tokens=stream_usage["cached"],
+                        latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                        status="ok",
+                        entry=model_info,
+                    )
+                    return
+            except Exception as e:
+                print(
+                    f"[Provider:Stream] Stripped parameters retry failed for {model_info['id']}: {e}"
+                )
+                if yielded_any:
+                    return
+
     if not success and not yielded_any:
-        fallback = MODELS[FALLBACK_MODEL_KEY]
+        fallback_keys = catalog.get_fallback_chain(
+            exclude_key=resolved_key,
+            require_vision=_payload_has_images(payload),
+        )
+        fb_key = fallback_keys[0] if fallback_keys else FALLBACK_MODEL_KEY
+        fallback = MODELS[fb_key]
         print(f"⚠️ [Provider:Stream] Falling back to {fallback['id']}")
         fallback_payload = sanitize_payload(
             {
                 "messages": payload.get("messages", []),
-                "temperature": 0.7,
-                "top_p": 0.4,
-                "max_completion_tokens": 1000,
+                "temperature": payload.get("temperature", 0.7),
+                "top_p": payload.get("top_p", 1.0),
+                "max_completion_tokens": payload.get(
+                    "max_completion_tokens", DEFAULT_MAX_COMPLETION_TOKENS
+                ),
             },
             fallback,
         )
         fallback_payload["stream"] = True
 
         f_cfg = PROVIDERS[fallback["provider"]]
-        f_headers = {
-            "Content-Type": "application/json",
-        }
+        f_headers = {"Content-Type": "application/json"}
         if f_cfg.get("api_key"):
             f_headers["Authorization"] = f"Bearer {f_cfg['api_key']}"
 
@@ -720,8 +1066,20 @@ async def call_provider_stream(model_key: str, payload: dict, retries: int = 2):
             f_cfg["url"],
             headers=f_headers,
             json=fallback_payload,
-            timeout=aiohttp.ClientTimeout(total=60),
+            timeout=aiohttp.ClientTimeout(total=DEFAULT_PROVIDER_TIMEOUT),
         ) as resp:
             resp.raise_for_status()
             async for chunk in consume_stream(resp):
                 yield chunk
+            await usage_tracker.record(
+                feature=feature,
+                provider=fallback["provider"],
+                model_id=fallback["id"],
+                user_id=user_id,
+                prompt_tokens=stream_usage["prompt"],
+                completion_tokens=stream_usage["completion"],
+                cached_tokens=stream_usage["cached"],
+                latency_ms=(time.perf_counter() - start_ts) * 1000.0,
+                status="fallback",
+                entry=fallback,
+            )

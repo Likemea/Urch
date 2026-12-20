@@ -1,20 +1,109 @@
 # Urch/commands/settings.py
-import json
-import os
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from systems.ai.catalog import catalog, is_model_healthy
+from systems.ai.functions.image_gen import VALID_NANO_BANANA_ASPECT_RATIOS
+from systems.ai.quota import compute_quota, format_quota_lines
+from systems.bot.commands.tts import VOICES
+from systems.bot.safeguard import check_safeguard, evaluate_safeguard, is_unsafe_verdict
 from systems.game.utils import (
-    get_user_ai_params,
-    set_user_ai_param,
     MODEL_LIST,
-    get_user_personas,
     add_new_persona,
     delete_user_persona,
-    equip_user_persona,
     edit_existing_persona,
+    equip_user_persona,
+    get_user_ai_params,
+    get_user_personas,
+    set_user_ai_param,
 )
+
+VOICE_LABELS = {val: label.split(" (")[0] for label, val in VOICES}
+
+
+def _format_text_model(model_val: str) -> str:
+    if not model_val or model_val == "Auto":
+        return "Auto"
+    resolved = catalog.resolve_text_key(model_val) or model_val
+    return MODEL_LIST.get(resolved, {}).get("disp", model_val)
+
+
+def _format_image_model(model_val: str) -> str:
+    if not model_val or model_val == "Auto":
+        return "Auto"
+    entry = catalog.image_models.get(model_val)
+    if entry:
+        return entry.get("disp", model_val)
+    return catalog.resolve_image_entry(model_val).get("disp", model_val)
+
+
+def _format_audio_model(model_val: str, models: dict) -> str:
+    if not model_val or model_val == "Auto":
+        return "Auto"
+    entry = models.get(model_val)
+    return entry.get("disp", model_val) if entry else model_val
+
+
+def _format_tooling(tooling_val) -> str:
+    if tooling_val in ("Auto", "True", "all", None):
+        return f"All ({len(AVAILABLE_TOOLS)}/{len(AVAILABLE_TOOLS)})"
+    if tooling_val in ("False", "", "none"):
+        return "Disabled"
+    enabled = [x.strip() for x in str(tooling_val).split(",") if x.strip()]
+    return f"{len(enabled)}/{len(AVAILABLE_TOOLS)} enabled"
+
+
+def build_settings_summary_embed(
+    user_params: dict, *, quota_status: dict | None = None
+) -> discord.Embed:
+    embed = discord.Embed(title="⚙️ Settings", color=discord.Color.blurple())
+
+    text_val = (
+        f"**Model:** {_format_text_model(user_params.get('model', 'Auto'))}\n"
+        f"**Reasoning:** {user_params.get('reasoning', 'none')}\n"
+        f"**Tools:** {_format_tooling(user_params.get('tooling', 'Auto'))}\n"
+        f"**Temp / Tokens:** {user_params.get('temperature', 0.75)} / {user_params.get('max_completion_tokens', 16384)}"
+    )
+    embed.add_field(name="💬 Text", value=text_val, inline=False)
+
+    img_val = (
+        f"**Model:** {_format_image_model(user_params.get('image_model', 'Auto'))}\n"
+        f"**Aspect Ratio:** {user_params.get('image_aspect_ratio', 'Auto')}"
+    )
+    embed.add_field(name="🎨 Image", value=img_val, inline=True)
+
+    tts_models = catalog.get_tts_models()
+    stt_models = catalog.get_stt_models()
+    voice_raw = user_params.get("tts_voice", "Auto")
+    voice_disp = "Auto" if voice_raw == "Auto" else VOICE_LABELS.get(voice_raw, voice_raw)
+    audio_val = (
+        f"**TTS:** {_format_audio_model(user_params.get('tts_model', 'Auto'), tts_models)}\n"
+        f"**Voice:** {voice_disp}\n"
+        f"**STT:** {_format_audio_model(user_params.get('stt_model', 'Auto'), stt_models)}"
+    )
+    embed.add_field(name="🔊 Audio", value=audio_val, inline=True)
+
+    active_persona = user_params.get("active_persona", "Default") or "Default"
+    embed.add_field(name="🎭 Persona", value=f"**Active:** {active_persona}", inline=False)
+
+    if quota_status is not None:
+        embed.add_field(
+            name="Compute Quota",
+            value=format_quota_lines(quota_status, show_usd=False),
+            inline=False,
+        )
+    return embed
+
+
+async def _return_to_hub(interaction: discord.Interaction, user_id: str, bot) -> None:
+    user_params = await get_user_ai_params(user_id)
+    view = MainSettingsView(user_id, bot)
+    embed = build_settings_summary_embed(user_params)
+    if interaction.response.is_done():
+        await interaction.edit_original_response(embed=embed, view=view)
+    else:
+        await interaction.response.edit_message(embed=embed, view=view)
 
 
 class SettingsCommand(commands.Cog):
@@ -36,42 +125,15 @@ class SettingsCommand(commands.Cog):
 
     async def view_settings(self, interaction: discord.Interaction):
         user_params = await get_user_ai_params(str(interaction.user.id))
-
-        params_display = []
-        for k, v in user_params.items():
-            if k in ["user_persona", "ai_persona"] and len(str(v)) > 50:
-                val_str = str(v)[:50] + "..."
-            elif k == "model":
-                if v == "Auto":
-                    val_str = "Auto"
-                else:
-                    val_str = MODEL_LIST.get(v, {}).get("disp", v)
-            elif k == "tooling":
-                if v in ("Auto", "True", "all"):
-                    val_str = f"All tools enabled ({len(AVAILABLE_TOOLS)}/{len(AVAILABLE_TOOLS)})"
-                elif v in ("False", "", "none"):
-                    val_str = "None (Disabled)"
-                else:
-                    enabled = [x.strip() for x in str(v).split(",") if x.strip()]
-                    val_str = (
-                        f"{len(enabled)}/{len(AVAILABLE_TOOLS)} enabled ({', '.join(enabled)})"
-                    )
-            else:
-                val_str = str(v)
-
-            params_display.append(f"**{k.replace('_', ' ').title()}:** {val_str}")
-
-        params_str = "\n".join(params_display)
-        embed = discord.Embed(
-            title="⚙️ Your AI Parameters", description=params_str, color=discord.Color.blue()
-        )
+        quota_status = await compute_quota.get_status(str(interaction.user.id))
+        embed = build_settings_summary_embed(user_params, quota_status=quota_status)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     async def edit_settings(self, interaction: discord.Interaction):
-        view = MainSettingsView(str(interaction.user.id), self.bot)
-        embed = discord.Embed(
-            title="⚙️ Settings", description="Choose a category", color=discord.Color.blurple()
-        )
+        user_id = str(interaction.user.id)
+        user_params = await get_user_ai_params(user_id)
+        view = MainSettingsView(user_id, self.bot)
+        embed = build_settings_summary_embed(user_params)
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
@@ -86,16 +148,28 @@ class MainSettingsView(discord.ui.View):
         self.user_id = user_id
         self.bot = bot
 
-    @discord.ui.button(label="Personas", style=discord.ButtonStyle.primary, emoji="🎭")
+    @discord.ui.button(label="Text", style=discord.ButtonStyle.primary, emoji="💬")
+    async def text_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        user_params = await get_user_ai_params(self.user_id)
+        view = TextSettingsView(self.user_id, user_params, self.bot, self)
+        await view.refresh_embed(interaction)
+
+    @discord.ui.button(label="Image", style=discord.ButtonStyle.secondary, emoji="🎨")
+    async def image_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        user_params = await get_user_ai_params(self.user_id)
+        view = ImageSettingsView(self.user_id, user_params, self.bot, self)
+        await view.refresh_embed(interaction)
+
+    @discord.ui.button(label="Audio", style=discord.ButtonStyle.secondary, emoji="🔊")
+    async def audio_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        user_params = await get_user_ai_params(self.user_id)
+        view = AudioSettingsView(self.user_id, user_params, self.bot, self)
+        await view.refresh_embed(interaction)
+
+    @discord.ui.button(label="Personas", style=discord.ButtonStyle.secondary, emoji="🎭")
     async def personas_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         personas, active_name = await get_user_personas(self.user_id)
         view = PersonasView(self.user_id, self.bot, self, personas, active_name)
-        await view.refresh_embed(interaction)
-
-    @discord.ui.button(label="Advanced", style=discord.ButtonStyle.secondary, emoji="⚙️")
-    async def advanced_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        user_params = await get_user_ai_params(self.user_id)
-        view = AdvancedSettingsView(self.user_id, user_params, self.bot, self)
         await view.refresh_embed(interaction)
 
 
@@ -237,11 +311,7 @@ class PersonasView(discord.ui.View):
             )
 
     async def back_callback(self, interaction: discord.Interaction):
-        view = MainSettingsView(self.user_id, self.bot)
-        embed = discord.Embed(
-            title="⚙️ Settings Menu", description="Choose a category", color=discord.Color.blurple()
-        )
-        await interaction.response.edit_message(embed=embed, view=view)
+        await _return_to_hub(interaction, self.user_id, self.bot)
 
 
 class PersonaModal(discord.ui.Modal):
@@ -255,9 +325,6 @@ class PersonaModal(discord.ui.Modal):
 
         title = "Create New Persona" if mode == "create" else f"Edit: {persona_name}"
         super().__init__(title=title)
-
-        default_u = ""
-        default_a = ""
 
         if mode == "create":
             self.p_name = discord.ui.TextInput(
@@ -287,20 +354,41 @@ class PersonaModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         name = self.p_name.value if self.mode == "create" else self.target_name
+        user_p_val = self.user_p.value or ""
+        ai_p_val = self.ai_p.value or ""
+
+        if user_p_val.strip() or ai_p_val.strip():
+            # Defer before remote safeguard evaluation so Discord's 3s interaction window doesn't expire.
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+            safeguard_func = getattr(interaction.client, "check_safeguard", check_safeguard)
+            persona_payload = (
+                f"Persona name: {name}\nAbout user: {user_p_val}\nCustom instructions: {ai_p_val}"
+            )
+            sg_result = await evaluate_safeguard(
+                safeguard_func, [], persona_payload, "", fail_closed=True
+            )
+            if is_unsafe_verdict(sg_result):
+                policy = sg_result.get("violated_policy", "Safety Policy")
+                await interaction.followup.send(
+                    f"🛡️ Persona blocked by safeguard ({policy}).",
+                    ephemeral=True,
+                )
+                return
 
         if self.mode == "create":
-            success, msg = await add_new_persona(
-                self.user_id, name, self.user_p.value, self.ai_p.value
-            )
+            success, msg = await add_new_persona(self.user_id, name, user_p_val, ai_p_val)
             if success:
                 await equip_user_persona(self.user_id, name)
                 await self.view_obj.refresh_embed(
                     interaction, msg=f"✅ Created & Equipped **{name}**"
                 )
+            elif interaction.response.is_done():
+                await interaction.followup.send(f"❌ Error: {msg}", ephemeral=True)
             else:
                 await interaction.response.send_message(f"❌ Error: {msg}", ephemeral=True)
         else:
-            await edit_existing_persona(self.user_id, name, self.user_p.value, self.ai_p.value)
+            await edit_existing_persona(self.user_id, name, user_p_val, ai_p_val)
             await self.view_obj.refresh_embed(interaction, msg=f"✅ Updated **{name}**")
 
 
@@ -311,16 +399,23 @@ class PersonaModal(discord.ui.Modal):
 AVAILABLE_TOOLS = [
     ("web_search", "🔍 Web Search", "DuckDuckGo web searching"),
     ("fetch_webpage", "🌐 Fetch Webpage", "Read webpage content and articles"),
-    ("execute_code", "🐍 Code Execution", "Run Python 3 scripts & calculations"),
-    ("generate_media", "🎨 Media Generation", "Generate AI images & TTS speech"),
+    ("execute_code", "🐍 Code Execution", "Run local offline Python scripts"),
+    ("generate_media", "🎨 Media Generation", "Generate images & speech"),
     ("forum_post", "💬 Forum Post", "Create posts in #urch-bot forum"),
+    ("mcp_utilities", "🧰 MCP Utilities", "Calculators, research, packages, news, network"),
+    ("mcp_media", "📊 MCP Media", "Charts, Mermaid diagrams, tables, FFmpeg"),
+    ("cloud_sandbox", "☁️ Cloud Sandbox", "Guarded Pollinations Linux sandbox (30s)"),
+    ("render_ui", "🧩 Interactive UI", "Embeds with buttons, dropdowns, polls & quizzes"),
+    ("read_channel", "📜 Channel History", "Read recent, searched, or pinned channel messages"),
 ]
 
 MODELS_PER_PAGE = 20
 
 
 def get_model_page_data():
-    items = list(MODEL_LIST.items())
+    items = [(k, v) for k, v in MODEL_LIST.items() if is_model_healthy(v)]
+    if not items:
+        items = list(MODEL_LIST.items())
     chunks = [items[i : i + MODELS_PER_PAGE] for i in range(0, len(items), MODELS_PER_PAGE)]
     return chunks if chunks else [[]]
 
@@ -331,27 +426,44 @@ class ModelSelect(discord.ui.Select):
         page = max(0, min(page, len(chunks) - 1))
         current_chunk = chunks[page]
 
+        resolved_current = (
+            "Auto"
+            if current_model == "Auto"
+            else (catalog.resolve_text_key(current_model) or str(current_model))
+        )
+
         options = []
         if page == 0:
             options.append(
-                discord.SelectOption(label="🔄 Auto", value="Auto", description="Let Urch choose")
+                discord.SelectOption(label="🔄 Auto", value="Auto", description="Automatic routing")
             )
         for key, info in current_chunk:
+            badges = []
+            if info.get("vision"):
+                badges.append("Vision")
+            if info.get("tools"):
+                badges.append("Tools")
+            tier_tag = info.get("access_tier", info.get("provider", "")).capitalize()
+            meta_parts = []
+            if tier_tag:
+                meta_parts.append(tier_tag)
+            if badges:
+                meta_parts.append("/".join(badges))
+            meta = " • ".join(meta_parts)
             options.append(
-                discord.SelectOption(label=info["disp"], value=key, description=info["id"])
+                discord.SelectOption(
+                    label=str(info["disp"])[:100],
+                    value=key,
+                    description=f"{info['id']} ({meta})"[:100],
+                )
             )
 
         for opt in options:
-            if opt.value == str(current_model):
+            if opt.value == resolved_current:
                 opt.default = True
 
-        placeholder = (
-            f"Choose model (Page {page + 1}/{len(chunks)})"
-            if len(chunks) > 1
-            else "Choose your model"
-        )
         super().__init__(
-            placeholder=placeholder, min_values=1, max_values=1, options=options, row=0
+            placeholder="Choose an Urch...", min_values=1, max_values=1, options=options, row=0
         )
         self.user_id = user_id
         self.page = page
@@ -366,16 +478,11 @@ class ModelSelect(discord.ui.Select):
 class ReasoningSelect(discord.ui.Select):
     def __init__(self, user_id, current_val):
         options = [
+            discord.SelectOption(label="Auto", value="auto", description="Decision-scaled depth"),
             discord.SelectOption(label="None", value="none", description="Fastest responses"),
-            discord.SelectOption(label="Low", value="low", description="Good for most tasks"),
-            discord.SelectOption(
-                label="Medium",
-                value="medium",
-                description="(Recommended) A balanced choice for general use and solid quality",
-            ),
-            discord.SelectOption(
-                label="High", value="high", description="Maximizes reasoning depth"
-            ),
+            discord.SelectOption(label="Low", value="low", description="Light reasoning"),
+            discord.SelectOption(label="Medium", value="medium", description="Balanced quality"),
+            discord.SelectOption(label="High", value="high", description="Maximum reasoning depth"),
         ]
 
         for opt in options:
@@ -440,7 +547,7 @@ class ToolingSelect(discord.ui.Select):
         await self.view.refresh_embed(interaction)
 
 
-class AdvancedSettingsView(discord.ui.View):
+class TextSettingsView(discord.ui.View):
     def __init__(self, user_id, params, bot, parent_view):
         super().__init__(timeout=300)
         self.user_id = user_id
@@ -448,11 +555,16 @@ class AdvancedSettingsView(discord.ui.View):
         self.parent_view = parent_view
 
         current_model = params.get("model", "Auto")
+        resolved_model = (
+            "Auto"
+            if current_model == "Auto"
+            else (catalog.resolve_text_key(current_model) or current_model)
+        )
         chunks = get_model_page_data()
         self.model_page = 0
-        if current_model != "Auto":
+        if resolved_model != "Auto":
             for idx, chunk in enumerate(chunks):
-                if any(key == current_model for key, _ in chunk):
+                if any(key == resolved_model for key, _ in chunk):
                     self.model_page = idx
                     break
 
@@ -497,8 +609,13 @@ class AdvancedSettingsView(discord.ui.View):
     def build_embed(self, user_params: dict) -> discord.Embed:
         desc = "## Current Configuration\n"
         model_key = user_params.get("model", "Auto")
+        resolved_key = (
+            "Auto" if model_key == "Auto" else (catalog.resolve_text_key(model_key) or model_key)
+        )
         model_disp = (
-            MODEL_LIST.get(model_key, {}).get("disp", model_key) if model_key != "Auto" else "Auto"
+            MODEL_LIST.get(resolved_key, {}).get("disp", model_key)
+            if resolved_key != "Auto"
+            else "Auto"
         )
 
         tooling_val = user_params.get("tooling", "Auto")
@@ -514,10 +631,10 @@ class AdvancedSettingsView(discord.ui.View):
         desc += f"**Reasoning:** {user_params.get('reasoning', 'none')}\n"
         desc += f"**Tooling:** {tooling_disp}\n"
         desc += f"**Temperature:** {user_params.get('temperature', 0.7)}\n"
-        desc += f"**Max Tokens:** {user_params.get('max_completion_tokens', 1000)}\n"
+        desc += f"**Max Tokens:** {user_params.get('max_completion_tokens', 16384)}\n"
 
         return discord.Embed(
-            title="🔧 Advanced Settings", description=desc, color=discord.Color.dark_grey()
+            title="💬 Text Settings", description=desc, color=discord.Color.blurple()
         )
 
     async def refresh_embed(self, interaction: discord.Interaction):
@@ -534,11 +651,252 @@ class AdvancedSettingsView(discord.ui.View):
         await interaction.response.send_modal(AdvancedParamsModal(self.user_id, self, params))
 
     async def back_callback(self, interaction: discord.Interaction):
-        view = MainSettingsView(self.user_id, self.bot)
-        embed = discord.Embed(
-            title="⚙️ Settings Menu", description="Choose a category", color=discord.Color.blurple()
+        await _return_to_hub(interaction, self.user_id, self.bot)
+
+
+AdvancedSettingsView = TextSettingsView
+
+
+# ───────────────────────────────
+# IMAGE SETTINGS
+# ───────────────────────────────
+
+
+class ImageModelSelect(discord.ui.Select):
+    def __init__(self, user_id: str, current_val: str):
+        options = [
+            discord.SelectOption(
+                label="Auto",
+                value="Auto",
+                description="Let Urch pick automatically",
+                default=(not current_val or current_val == "Auto"),
+            )
+        ]
+        healthy = [(k, v) for k, v in catalog.image_models.items() if is_model_healthy(v)]
+        if not healthy:
+            healthy = list(catalog.image_models.items())
+        for key, info in healthy[:24]:
+            options.append(
+                discord.SelectOption(
+                    label=str(info.get("disp", key))[:100],
+                    value=key,
+                    description=str(info.get("id", key))[:100],
+                    default=(current_val == key),
+                )
+            )
+        super().__init__(placeholder="Image Model", options=options, row=0)
+        self.user_id = user_id
+
+    async def callback(self, interaction: discord.Interaction):
+        await set_user_ai_param(self.user_id, "image_model", self.values[0])
+        await self.view.refresh_embed(interaction)
+
+
+class ImageAspectRatioSelect(discord.ui.Select):
+    def __init__(self, user_id: str, current_val: str):
+        options = [
+            discord.SelectOption(
+                label="Auto",
+                value="Auto",
+                description="Model default dimensions",
+                default=(not current_val or current_val == "Auto"),
+            )
+        ]
+        for ratio in VALID_NANO_BANANA_ASPECT_RATIOS:
+            options.append(
+                discord.SelectOption(
+                    label=ratio,
+                    value=ratio,
+                    default=(current_val == ratio),
+                )
+            )
+        super().__init__(placeholder="Aspect Ratio", options=options, row=1)
+        self.user_id = user_id
+
+    async def callback(self, interaction: discord.Interaction):
+        await set_user_ai_param(self.user_id, "image_aspect_ratio", self.values[0])
+        await self.view.refresh_embed(interaction)
+
+
+class ImageSettingsView(discord.ui.View):
+    def __init__(self, user_id: str, params: dict, bot, main_view):
+        super().__init__(timeout=300)
+        self.user_id = user_id
+        self.bot = bot
+        self.main_view = main_view
+        self.rebuild_components(params)
+
+    def rebuild_components(self, params: dict):
+        self.clear_items()
+        self.add_item(ImageModelSelect(self.user_id, params.get("image_model", "Auto")))
+        self.add_item(
+            ImageAspectRatioSelect(self.user_id, params.get("image_aspect_ratio", "Auto"))
         )
-        await interaction.response.edit_message(embed=embed, view=view)
+        back_btn = discord.ui.Button(
+            label="Back", style=discord.ButtonStyle.secondary, emoji="◀", row=2
+        )
+        back_btn.callback = self.back_callback
+        self.add_item(back_btn)
+
+    def build_embed(self, user_params: dict) -> discord.Embed:
+        desc = (
+            f"**Model:** {_format_image_model(user_params.get('image_model', 'Auto'))}\n"
+            f"**Aspect Ratio:** {user_params.get('image_aspect_ratio', 'Auto')}"
+        )
+        return discord.Embed(
+            title="🎨 Image Settings", description=desc, color=discord.Color.teal()
+        )
+
+    async def refresh_embed(self, interaction: discord.Interaction):
+        user_params = await get_user_ai_params(self.user_id)
+        self.rebuild_components(user_params)
+        embed = self.build_embed(user_params)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(embed=embed, view=self)
+
+    async def back_callback(self, interaction: discord.Interaction):
+        await _return_to_hub(interaction, self.user_id, self.bot)
+
+
+# ───────────────────────────────
+# AUDIO SETTINGS
+# ───────────────────────────────
+
+
+class TTSModelSelect(discord.ui.Select):
+    def __init__(self, user_id: str, current_val: str):
+        options = [
+            discord.SelectOption(
+                label="Auto",
+                value="Auto",
+                description="Default TTS model",
+                default=(not current_val or current_val == "Auto"),
+            )
+        ]
+        tts_models = catalog.get_tts_models()
+        healthy = [(k, v) for k, v in tts_models.items() if is_model_healthy(v)]
+        if not healthy:
+            healthy = list(tts_models.items())
+        for model_id, info in healthy[:24]:
+            options.append(
+                discord.SelectOption(
+                    label=str(info.get("disp", model_id))[:100],
+                    value=model_id,
+                    description=model_id[:100],
+                    default=(current_val == model_id),
+                )
+            )
+        super().__init__(placeholder="TTS Model", options=options, row=0)
+        self.user_id = user_id
+
+    async def callback(self, interaction: discord.Interaction):
+        await set_user_ai_param(self.user_id, "tts_model", self.values[0])
+        await self.view.refresh_embed(interaction)
+
+
+class TTSVoiceSelect(discord.ui.Select):
+    def __init__(self, user_id: str, current_val: str):
+        options = [
+            discord.SelectOption(
+                label="Auto",
+                value="Auto",
+                description="Default voice (Nova)",
+                default=(not current_val or current_val == "Auto"),
+            )
+        ]
+        for label, val in VOICES:
+            options.append(
+                discord.SelectOption(
+                    label=label[:100],
+                    value=val,
+                    default=(current_val == val),
+                )
+            )
+        super().__init__(placeholder="TTS Voice", options=options, row=1)
+        self.user_id = user_id
+
+    async def callback(self, interaction: discord.Interaction):
+        await set_user_ai_param(self.user_id, "tts_voice", self.values[0])
+        await self.view.refresh_embed(interaction)
+
+
+class STTModelSelect(discord.ui.Select):
+    def __init__(self, user_id: str, current_val: str):
+        options = [
+            discord.SelectOption(
+                label="Auto",
+                value="Auto",
+                description="Default transcription model",
+                default=(not current_val or current_val == "Auto"),
+            )
+        ]
+        stt_models = catalog.get_stt_models()
+        healthy = [(k, v) for k, v in stt_models.items() if is_model_healthy(v)]
+        if not healthy:
+            healthy = list(stt_models.items())
+        for model_id, info in healthy[:24]:
+            options.append(
+                discord.SelectOption(
+                    label=str(info.get("disp", model_id))[:100],
+                    value=model_id,
+                    description=model_id[:100],
+                    default=(current_val == model_id),
+                )
+            )
+        super().__init__(placeholder="Transcription Model", options=options, row=2)
+        self.user_id = user_id
+
+    async def callback(self, interaction: discord.Interaction):
+        await set_user_ai_param(self.user_id, "stt_model", self.values[0])
+        await self.view.refresh_embed(interaction)
+
+
+class AudioSettingsView(discord.ui.View):
+    def __init__(self, user_id: str, params: dict, bot, main_view):
+        super().__init__(timeout=300)
+        self.user_id = user_id
+        self.bot = bot
+        self.main_view = main_view
+        self.rebuild_components(params)
+
+    def rebuild_components(self, params: dict):
+        self.clear_items()
+        self.add_item(TTSModelSelect(self.user_id, params.get("tts_model", "Auto")))
+        self.add_item(TTSVoiceSelect(self.user_id, params.get("tts_voice", "Auto")))
+        self.add_item(STTModelSelect(self.user_id, params.get("stt_model", "Auto")))
+        back_btn = discord.ui.Button(
+            label="Back", style=discord.ButtonStyle.secondary, emoji="◀", row=3
+        )
+        back_btn.callback = self.back_callback
+        self.add_item(back_btn)
+
+    def build_embed(self, user_params: dict) -> discord.Embed:
+        tts_models = catalog.get_tts_models()
+        stt_models = catalog.get_stt_models()
+        voice_raw = user_params.get("tts_voice", "Auto")
+        voice_disp = "Auto" if voice_raw == "Auto" else VOICE_LABELS.get(voice_raw, voice_raw)
+        desc = (
+            f"**TTS Model:** {_format_audio_model(user_params.get('tts_model', 'Auto'), tts_models)}\n"
+            f"**TTS Voice:** {voice_disp}\n"
+            f"**Transcription:** {_format_audio_model(user_params.get('stt_model', 'Auto'), stt_models)}"
+        )
+        return discord.Embed(
+            title="🔊 Audio Settings", description=desc, color=discord.Color.purple()
+        )
+
+    async def refresh_embed(self, interaction: discord.Interaction):
+        user_params = await get_user_ai_params(self.user_id)
+        self.rebuild_components(user_params)
+        embed = self.build_embed(user_params)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(embed=embed, view=self)
+        else:
+            await interaction.response.edit_message(embed=embed, view=self)
+
+    async def back_callback(self, interaction: discord.Interaction):
+        await _return_to_hub(interaction, self.user_id, self.bot)
 
 
 def clamp(value, min_value, max_value):
@@ -560,10 +918,10 @@ class AdvancedParamsModal(discord.ui.Modal, title="Parameters"):
         )
 
         self.max_completion_tokens = discord.ui.TextInput(
-            label="Max Tokens (5 - 2048)",
-            placeholder="1000",
+            label="Max Tokens (5 - 32768)",
+            placeholder="16384",
             required=False,
-            default=str(params.get("max_completion_tokens", 1000)),
+            default=str(params.get("max_completion_tokens", 16384)),
         )
 
         self.add_item(self.temperature)
@@ -573,7 +931,7 @@ class AdvancedParamsModal(discord.ui.Modal, title="Parameters"):
         try:
             if self.max_completion_tokens.value:
                 raw = int(self.max_completion_tokens.value)
-                clamped = clamp(raw, 5, 2048)
+                clamped = clamp(raw, 5, 32768)
                 await set_user_ai_param(self.user_id, "max_completion_tokens", clamped)
 
             if self.temperature.value:
